@@ -47,9 +47,13 @@ Filmy: to samo z `smb://miniony-dane.local/filmy`.
 
 ```bash
 rsync -av miniony@miniony-dane.local:/srv/dane/ dane/
-uv run python -m app.pojazdy testuj dane/
-uv run python -m app.pojazdy testuj-swiatla dane/
+uv run python -m app.pojazdy ucz dane/_trening/            # uczenie tylko na części treningowej
+uv run python -m app.pojazdy testuj dane/_test/            # pomiar tylko na części testowej
+uv run python -m app.pojazdy testuj-swiatla dane/_swiatla/
 ```
+
+Nie uruchamiaj `testuj dane/`: program wziąłby wtedy `polskie/`, `wlaczone/` i `_test/`
+za osobne klasy i pomieszał zdjęcia treningowe z testowymi.
 
 Bez `rsync` (np. Windows): `scp -r miniony@10.224.205.40:/srv/dane .`
 
@@ -58,13 +62,23 @@ Bez `rsync` (np. Windows): `scp -r miniony@10.224.205.40:/srv/dane .`
 ```
 dane/
   policja/  straz_pozarna/  pogotowie/  inne_sluzby/  zwykly/   # klasa pojazdu
-  wlaczone/  wylaczone/                                          # kopie: sygnały świetlne
-  zrodla.csv                                                     # plik, źródło (link), licencja
+    trenowanie(70)/      # ok. 70% zdjęć danej klasy: do uczenia
+    testowanie(30)/      # ok. 30%: tylko do pomiaru, nigdy do uczenia
+  wlaczone/  wylaczone/  # kopie zdjęć pojazdów służb wg sygnałów świetlnych
+  polskie/pa_project-2-yolov8/   # dataset YOLO od Szymona (Roboflow, CC BY 4.0)
+  zrodla.csv             # plik, źródło (link), licencja
+  _trening/  _test/  _swiatla/   # widoki (linki) do poleceń programu, nie wrzucaj tam plików
+filmy/
+  filmy_flat/            # nagrania mp4
 ```
 
+- Zdjęcia wrzucaj do `<klasa>/trenowanie(70)/` albo `<klasa>/testowanie(30)/`, nie bezpośrednio do `<klasa>/`.
+- Zdjęcia z jednego filmu albo jednej sesji zdjęciowej trzymaj w tej samej części. Inaczej test jest zawyżony.
+- Każde zdjęcie pojazdu służb trafia też jako kopia do `wlaczone/` albo `wylaczone/`.
 - Nazwy plików: `policja_001.jpg`, `straz_001.jpg`, `pogotowie_001.jpg`, `inne_001.jpg`, `zwykly_001.jpg`.
-- Każde zdjęcie pojazdu służb trafia do folderu klasy **i** jako kopia do `wlaczone/` albo `wylaczone/`.
 - Źródło każdego zdjęcia zapisz w `dane/zrodla.csv`.
+- `_trening/<klasa>` prowadzi do `<klasa>/trenowanie(70)`, `_test/<klasa>` do `<klasa>/testowanie(30)`,
+  `_swiatla/` do `wlaczone/` i `wylaczone/`. Linki są względne, więc działają też po `rsync -a`.
 - Folder `dane/` jest w `.gitignore`: zdjęć nie commitujemy.
 
 ## Gdy nie działa
