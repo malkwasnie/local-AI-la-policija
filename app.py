@@ -1,7 +1,6 @@
 """Interfejs Streamlit: analiza nagrania MP4 pod kątem pojazdów uprzywilejowanych."""
 import io
 import os
-import shutil
 import tempfile
 import traceback
 import wave
@@ -57,62 +56,58 @@ def _video_fps(path: str) -> float:
         cap.release()
 
 
-def _new_workdir() -> Path:
-    old = st.session_state.get("workdir")
-    if old:
-        shutil.rmtree(old, ignore_errors=True)
-    workdir = Path(tempfile.mkdtemp(prefix="pojazdy_"))
-    st.session_state["workdir"] = str(workdir)
-    return workdir
-
-
 def _has_lightbar(rec: dict) -> bool:
     return any("lightbar_box_2d" in v for v in rec.get("vehicles", []))
 
 
 def _run_analysis(source: str, device: str, upload) -> None:
     """Uruchamia silnik i zapisuje wynik w session_state. Błędy pokazuje jako st.error."""
-    workdir = _new_workdir()
     for key in ("result", "alarm_pending"):
         st.session_state.pop(key, None)
-    if upload is not None:
-        source = str(workdir / "wejscie.mp4")
-        Path(source).write_bytes(upload.getbuffer())
-    elif not source or not Path(source).is_file():
-        st.error("Nie znaleziono pliku pod podaną ścieżką.")
-        return
-    elif Path(source).suffix.lower() != ".mp4":
-        st.error("Plik musi mieć rozszerzenie .mp4.")
-        return
+    if upload is None:
+        if not source or not Path(source).is_file():
+            st.error("Nie znaleziono pliku pod podaną ścieżką.")
+            return
+        if Path(source).suffix.lower() != ".mp4":
+            st.error("Plik musi mieć rozszerzenie .mp4.")
+            return
 
-    out_video = str(workdir / "wynik.mp4")
-    out_json = str(workdir / "wynik.json")
-    progress = st.progress(0.0, text="Uruchamianie modelu")
-    try:
-        engine_name, process_video = _load_engine()
-        records, fps = process_video(
-            source,
-            out_video,
-            out_json,
-            device,
-            lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
-                                        text=f"Analiza: {int(float(p) * 100)}%"),
-        )
-        video_bytes = Path(out_video).read_bytes()
-        json_bytes = Path(out_json).read_bytes()
-    except Exception as exc:
+    # Katalog roboczy znika zaraz po odczycie wyników; odtwarzacz, pobieranie
+    # i podgląd klatek korzystają z bajtów w session_state.
+    with tempfile.TemporaryDirectory(prefix="pojazdy_") as tmp:
+        workdir = Path(tmp)
+        if upload is not None:
+            source = str(workdir / "wejscie.mp4")
+            Path(source).write_bytes(upload.getbuffer())
+        out_video = str(workdir / "wynik.mp4")
+        out_json = str(workdir / "wynik.json")
+        progress = st.progress(0.0, text="Uruchamianie modelu")
+        try:
+            engine_name, process_video = _load_engine()
+            records, fps = process_video(
+                source,
+                out_video,
+                out_json,
+                device,
+                lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
+                                            text=f"Analiza: {int(float(p) * 100)}%"),
+            )
+            video_bytes = Path(out_video).read_bytes()
+            json_bytes = Path(out_json).read_bytes()
+            video_fps = _video_fps(out_video)
+        except Exception as exc:
+            progress.empty()
+            st.error(f"Analiza nie powiodła się: {type(exc).__name__}: {str(exc)[:200]}")
+            with st.expander("Szczegóły"):
+                st.code(traceback.format_exc())
+            return
         progress.empty()
-        st.error(f"Analiza nie powiodła się: {type(exc).__name__}: {str(exc)[:200]}")
-        with st.expander("Szczegóły"):
-            st.code(traceback.format_exc())
-        return
-    progress.empty()
     st.session_state["result"] = {
         "records": records,
         "fps": float(fps),
         "video": video_bytes,
         "json": json_bytes,
-        "video_fps": _video_fps(out_video),
+        "video_fps": video_fps,
         "engine": engine_name,
         "device": device,
         "source_name": Path(source).name if upload is None else upload.name,
