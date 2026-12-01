@@ -216,3 +216,63 @@ Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem,
 
 Znane ograniczenia: lampy w grillu lub zderzaku (poniżej górnych 40% ramki) nie są
 brane pod uwagę; światła stop małych aut obok radiowozu dają pojedyncze fałszywe alarmy.
+
+## Interfejs (Streamlit)
+
+Plik `app.py`. Wybór nagrania MP4 (upload do 200 MB albo ścieżka lokalna), analiza
+lokalna, odtwarzacz wyniku, metryki, wykresy po klatkach, podgląd JSON jednej klatki,
+pobieranie MP4 i JSON.
+
+```bash
+uv sync
+uv run streamlit run app.py
+```
+
+Silnik wybiera zmienna `POJAZDY_SILNIK`:
+
+| Wartość | Import | Uwagi |
+|---|---|---|
+| brak albo `intel` | `intel_pipeline.process_video` | domyślny; model OpenVINO z `models/` |
+| `pipeline` | `pipeline.process_video` | silnik z `pipeline.py` |
+
+UI woła `process_video(wejscie, wyjscie_mp4, wyjscie_json, urzadzenie, callback)` i nic poza tym.
+Klucze rekordu inne niż `emergency_active` i `vehicles` czyta przez `.get()`:
+`strobe_energy` (wykres energii błysków) i `backend` (podpis pod alarmem). Gdy ich nie ma,
+UI ich nie pokazuje.
+
+Co pokazuje po analizie:
+
+- komunikat alarmu tekstem: liczba klatek z alarmem i czas pierwszego (z FPS pliku wynikowego),
+- 5 metryk: średni FPS potoku, czas na klatkę (1000/FPS), klatki z alarmem, klatki z ramką belki,
+  maksymalna pewność detekcji,
+- wideo z ramkami i suwak klatki z JSON tej klatki (wynik trzymany w `st.session_state`,
+  suwak nie czyta MP4 ponownie),
+- wykres alarmu po klatkach i wykres pewności (oraz energii błysków, jeśli silnik ją zwraca),
+- w panelu bocznym: wybór urządzenia (AUTO, CPU, GPU, NPU; domyślnie CPU) i obciążenie CPU/RAM
+  z `psutil` z chwili odświeżenia strony.
+
+Sygnał dźwiękowy jest domyślnie wyłączony. Po włączeniu gra raz, po zakończeniu analizy
+z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym sesji
+i są usuwane przy kolejnej analizie.
+
+Motyw w `.streamlit/config.toml`, bez własnego CSS. Kontrast (WCAG, obliczony z luminancji):
+
+| Para | Stosunek |
+|---|---|
+| tekst `#E8EDF3` na tle `#0F141C` | 15,7:1 |
+| tekst na tle drugorzędnym `#1A222E` | 13,6:1 |
+| biały tekst na akcencie `#1C74D4` (przycisk) | 4,67:1 |
+| akcent `#1C74D4` na tle `#0F141C` | 3,96:1 |
+| czerwień alarmu `#FF6B6B` na `#0F141C` | 6,65:1 |
+
+Odstępstwo: akcent jako kolor tekstu na ciemnym tle (wartość suwaka) ma 3,96:1, poniżej 4,5:1.
+Jaśniejszy akcent dawałby biały tekst na przycisku poniżej 4,5:1; oba progi naraz są
+przy tym tle nieosiągalne.
+
+![Stan pusty, 1440 px](docs/ui/pusty-1440.png)
+
+![Wynik analizy 15s.mp4, 1440 px](docs/ui/wynik-1440.png)
+
+![Wynik analizy 15s.mp4, 390 px](docs/ui/wynik-390.png)
+
+Zrzuty: silnik `intel_pipeline`, OpenVINO CPU, MacBook Air M1. Na GPU i NPU interfejs nie był sprawdzany.

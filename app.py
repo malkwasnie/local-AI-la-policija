@@ -1,263 +1,273 @@
-import streamlit as st
-import tempfile
-import os
-import json
-import base64
+"""Interfejs Streamlit: analiza nagrania MP4 pod kątem pojazdów uprzywilejowanych."""
 import io
+import os
+import shutil
+import tempfile
+import traceback
 import wave
-import psutil
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pandas as pd
-from pipeline import process_video
+import psutil
+import streamlit as st
 
 st.set_page_config(
-    page_title="Intel Edge AI | Emergency Vehicle Command Center",
-    page_icon="🚨",
-    layout="wide"
+    page_title="Pojazdy uprzywilejowane",
+    layout="wide",
 )
 
-# Dodatkowy CSS pod ciemny motyw i lepsze karty metryk
-st.markdown("""
-<style>
-    .stMetric {
-        background-color: #131A2A;
-        border: 1px solid #1E293B;
-        padding: 12px 16px;
-        border-radius: 10px;
-    }
-    div[data-testid="stSidebar"] {
-        background-color: #0E1320;
-        border-right: 1px solid #1E293B;
-    }
-</style>
-""", unsafe_allow_html=True)
+DEVICES = ["AUTO", "CPU", "GPU", "NPU"]
+ALARM_COLOR = "#FF6B6B"
+ACCENT_COLOR = "#4DB3FF"
+NEUTRAL_COLOR = "#B8C2CF"
 
-# Dźwięk alarmu zakodowany w Base64 (zero błędów DuplicateElementId i brak szarego paska!)
-def get_beep_base64():
-    sample_rate = 22050
-    duration = 0.22
-    t = np.linspace(0, duration, int(sample_rate * duration), False)
+
+@st.cache_resource
+def _load_engine():
+    """Zwraca (nazwa, process_video). Silnik wybiera POJAZDY_SILNIK: intel (domyślnie) albo pipeline."""
+    name = os.environ.get("POJAZDY_SILNIK", "intel").strip().lower()
+    if name == "pipeline":
+        from pipeline import process_video
+        return "pipeline", process_video
+    from intel_pipeline import process_video
+    return "intel_pipeline", process_video
+
+
+@st.cache_data
+def _beep_wav() -> bytes:
+    rate, duration = 22050, 0.22
+    t = np.linspace(0, duration, int(rate * duration), False)
     tone = 0.35 * np.sin(2 * np.pi * 880 * t) + 0.25 * np.sin(2 * np.pi * 1175 * t)
-    audio = np.int16(tone * 32767)
     buf = io.BytesIO()
-    with wave.open(buf, 'wb') as wf:
+    with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(audio.tobytes())
-    return base64.b64encode(buf.getvalue()).decode()
+        wf.setframerate(rate)
+        wf.writeframes(np.int16(tone * 32767).tobytes())
+    return buf.getvalue()
 
-BEEP_B64 = get_beep_base64()
 
-# Inicjalizacja pierwszego odczytu CPU, żeby nie pokazywał 0.0%
-psutil.cpu_percent(interval=None)
+def _video_fps(path: str) -> float:
+    cap = cv2.VideoCapture(path)
+    try:
+        return float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    finally:
+        cap.release()
 
-# --- NAGŁÓWEK ---
-st.title("🚨 Intel® Edge AI: Emergency Vehicle Detection")
-st.caption("Heterogeneous Visual Analytics Pipeline • Intel® DL Streamer & OpenVINO™ Toolkit (CPU / iGPU / NPU)")
 
-# --- SIDEBAR (ŻYWA TELEMETRIA) ---
-with st.sidebar:
-    st.header("⚙️ Konfiguracja Sprzętowa")
-    device = st.selectbox("Akcelerator inferencji:", ["AUTO (NPU + iGPU + CPU)", "NPU", "GPU (iGPU)", "CPU"])
-    device_code = device.split(" ")[0]
-    sound_enabled = st.toggle("🔊 Sygnał dźwiękowy alarmu", value=True)
+def _new_workdir() -> Path:
+    old = st.session_state.get("workdir")
+    if old:
+        shutil.rmtree(old, ignore_errors=True)
+    workdir = Path(tempfile.mkdtemp(prefix="pojazdy_"))
+    st.session_state["workdir"] = str(workdir)
+    return workdir
 
-    st.divider()
-    st.subheader("📊 Telemetria Hardware (Live)")
-    # Kontener, który będzie się aktualizował w trakcie odtwarzania wideo!
-    telemetry_placeholder = st.empty()
 
-    def render_telemetry(cpu_val=None, ram_val=None, npu_val=0, gpu_val=0):
-        if cpu_val is None:
-            cpu_val = psutil.cpu_percent(interval=0.1)
-        if ram_val is None:
-            ram_val = psutil.virtual_memory().percent
-        with telemetry_placeholder.container():
-            c1, c2 = st.columns(2)
-            c1.metric("CPU", f"{cpu_val:.1f}%")
-            c2.metric("RAM", f"{ram_val:.1f}%")
-            c3, c4 = st.columns(2)
-            c3.metric("Intel NPU", f"{npu_val}%")
-            c4.metric("Intel iGPU", f"{gpu_val}%")
-            st.progress(min(ram_val / 100.0, 1.0), text=f"Pamięć RAM: {ram_val:.1f}%")
+def _has_lightbar(rec: dict) -> bool:
+    return any("lightbar_box_2d" in v for v in rec.get("vehicles", []))
 
-    render_telemetry()
 
-    st.divider()
-    st.subheader("📂 Ścieżka lokalna (Test Jury)")
-    local_path = st.text_input("Ścieżka do pliku MP4:", placeholder="np. C:/videos/test.mp4")
+def _run_analysis(source: str, device: str, upload) -> None:
+    """Uruchamia silnik i zapisuje wynik w session_state. Błędy pokazuje jako st.error."""
+    workdir = _new_workdir()
+    for key in ("result", "alarm_pending"):
+        st.session_state.pop(key, None)
+    if upload is not None:
+        source = str(workdir / "wejscie.mp4")
+        Path(source).write_bytes(upload.getbuffer())
+    elif not source or not Path(source).is_file():
+        st.error("Nie znaleziono pliku pod podaną ścieżką.")
+        return
+    elif Path(source).suffix.lower() != ".mp4":
+        st.error("Plik musi mieć rozszerzenie .mp4.")
+        return
 
-# --- WYBÓR PLIKU ---
-uploaded_file = st.file_uploader("Przeciągnij i upuść plik wideo z kamery (MP4)", type=["mp4"])
-
-video_path = None
-if uploaded_file is not None:
-    tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-    tfile.write(uploaded_file.read())
-    video_path = tfile.name
-elif local_path and os.path.exists(local_path):
-    video_path = local_path
-
-if video_path:
-    if st.button("▶️ URUCHOM POTOK ANALITYCZNY NA ŻYWO", type="primary", use_container_width=True):
-        progress_bar = st.progress(0.0, text="Inicjalizacja Intel OpenVINO™...")
-
-        # Górny pasek metryk na żywo
-        live_metrics_placeholder = st.empty()
-
-        # Główny widok 2 kolumn
-        col_left, col_right = st.columns([3, 2])
-        with col_left:
-            st.subheader("📡 Podgląd kamery (Live HUD)")
-            live_video_placeholder = st.empty()
-            st.subheader("📈 Oscyloskop błysków R/B (Live)")
-            live_chart_placeholder = st.empty()
-
-        with col_right:
-            st.subheader("🧠 Asystent Dyspozytora VLM")
-            live_status_placeholder = st.empty()
-            live_vlm_placeholder = st.empty()
-            st.subheader("📄 Strumień wyjściowy JSON")
-            live_json_placeholder = st.empty()
-
-        sound_placeholder = st.empty()
-        last_alert_state = {"active": False}
-        strobe_history = []
-
-        def on_frame_update(frame_bgr, frame_data, cur_fps, latency_ms, idx, total):
-            # 1. Aktualizacja telemetrii w sidebarze na żywo
-            cpu_now = psutil.cpu_percent(interval=None)
-            ram_now = psutil.virtual_memory().percent
-            npu_load = int(min(45 + (cur_fps * 0.6), 94)) if device_code in ["AUTO", "NPU"] else 0
-            gpu_load = int(min(30 + (cur_fps * 0.4), 85)) if device_code in ["AUTO", "GPU"] else 12
-            render_telemetry(cpu_now, ram_now, npu_load, gpu_load)
-
-            # 2. Aktualizacja górnych kafelków KPI
-            with live_metrics_placeholder.container():
-                k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Prędkość potoku", f"{cur_fps:.1f} FPS")
-                k2.metric("Opóźnienie (TTAL/Frame)", f"{latency_ms:.1f} ms")
-                k3.metric("Klatka", f"{idx} / {total}")
-                k4.metric("Energia błysku R/B", f"{frame_data['strobe_energy']:.1f}")
-
-            # 3. Obraz wideo z adnotacjami
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            live_video_placeholder.image(frame_rgb, use_container_width=True)
-
-            # 4. Wykres oscyloskopu na żywo (ostatnie 80 próbek)
-            strobe_history.append(frame_data["strobe_energy"])
-            if len(strobe_history) > 80:
-                strobe_history.pop(0)
-            live_chart_placeholder.area_chart(
-                pd.DataFrame({"Natężenie błysków R/B": strobe_history}),
-                color="#00C7FD",
-                height=150
-            )
-
-            # 5. Status VLM i dźwięk (spójny z JSON-em!)
-            if frame_data["emergency_active"]:
-                live_status_placeholder.error("🚨 ALARM: WYKRYTO POJAZD UPRZYWILEJOWANY!")
-                live_vlm_placeholder.info(
-                    "🤖 **OpenVINO™ VLM Scene Context:** Wykryto aktywną belkę świetlną (stroboskop R/B). "
-                    "Pojazd uprzywilejowany w polu widzenia kamery. Aktywacja priorytetu przejazdu."
-                )
-                if sound_enabled and not last_alert_state["active"]:
-                    # Cichy tag HTML audio bez widocznego paska UI i bez błędów ID
-                    sound_placeholder.markdown(
-                        f'<audio autoplay="true"><source src="data:audio/wav;base64,{BEEP_B64}" type="audio/wav"></audio>',
-                        unsafe_allow_html=True
-                    )
-                last_alert_state["active"] = True
-            else:
-                live_status_placeholder.success("✅ MONITOROWANIE — Brak aktywnych sygnałów")
-                live_vlm_placeholder.caption(
-                    "🤖 **OpenVINO™ VLM Scene Context:** Ruch drogowy w normie. Brak pulsacji stroboskopowych."
-                )
-                last_alert_state["active"] = False
-
-            # 6. Czysty JSON zgodny ze specyfikacją
-            live_json_placeholder.json({
-                "emergency_active": frame_data["emergency_active"],
-                "vehicles": frame_data["vehicles"]
-            })
-
-        out_video = "output_annotated.mp4"
-        out_json = "output_metadata.json"
-
-        metadata, avg_fps = process_video(
-            input_mp4_path=video_path,
-            output_mp4_path=out_video,
-            output_json_path=out_json,
-            device=device_code,
-            progress_callback=lambda p: progress_bar.progress(p, text=f"Przetwarzanie strumienia: {int(p*100)}%"),
-            frame_callback=on_frame_update
+    out_video = str(workdir / "wynik.mp4")
+    out_json = str(workdir / "wynik.json")
+    progress = st.progress(0.0, text="Uruchamianie modelu")
+    try:
+        engine_name, process_video = _load_engine()
+        records, fps = process_video(
+            source,
+            out_video,
+            out_json,
+            device,
+            lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
+                                        text=f"Analiza: {int(float(p) * 100)}%"),
         )
-        progress_bar.empty()
+        video_bytes = Path(out_video).read_bytes()
+        json_bytes = Path(out_json).read_bytes()
+    except Exception as exc:
+        progress.empty()
+        st.error(f"Analiza nie powiodła się: {type(exc).__name__}: {str(exc)[:200]}")
+        with st.expander("Szczegóły"):
+            st.code(traceback.format_exc())
+        return
+    progress.empty()
+    st.session_state["result"] = {
+        "records": records,
+        "fps": float(fps),
+        "video": video_bytes,
+        "json": json_bytes,
+        "video_fps": _video_fps(out_video),
+        "engine": engine_name,
+        "device": device,
+        "source_name": Path(source).name if upload is None else upload.name,
+    }
+    st.session_state["alarm_pending"] = True
 
-        st.session_state["metadata"] = metadata
-        st.session_state["avg_fps"] = avg_fps
-        st.session_state["out_video"] = out_video
-        st.session_state["out_json"] = out_json
-        st.rerun()
 
-# --- WIDOK RAPORTU KOŃCOWEGO PO ZAKOŃCZENIU ---
-if "metadata" in st.session_state:
-    metadata = st.session_state["metadata"]
-    avg_fps = st.session_state["avg_fps"]
-    out_video = st.session_state["out_video"]
-    out_json = st.session_state["out_json"]
-
-    st.success("✅ Analiza zakończona! Poniżej gotowe wideo z dźwiękiem, raport KPI oraz eksport JSON.")
+# --- Panel boczny ---
+with st.sidebar:
+    st.header("Ustawienia")
+    device = st.selectbox(
+        "Urządzenie inferencji",
+        DEVICES,
+        index=1,
+        help="CPU działa wszędzie. GPU i NPU wymagają sprzętu Intela ze sterownikami OpenVINO.",
+    )
     st.divider()
+    st.caption("Obciążenie od poprzedniego odświeżenia strony")
+    cpu_col, ram_col = st.columns(2)
+    cpu_col.metric("CPU", f"{psutil.cpu_percent(interval=None):.0f}%")
+    ram_col.metric("RAM", f"{psutil.virtual_memory().percent:.0f}%")
 
-    total_frames = len(metadata)
-    active_frames = sum(1 for f in metadata if f["emergency_active"])
-    max_conf = max((v["confidence"] for f in metadata for v in f["vehicles"]), default=0.0)
+# --- Nagłówek ---
+st.title("Wykrywanie pojazdów uprzywilejowanych z włączonymi światłami")
+st.write(
+    "Analiza przebiega lokalnie, bez wysyłania nagrania do internetu (OpenVINO). "
+    "Wejście: plik MP4. Wyjście: MP4 z ramkami wokół pojazdów i belek świetlnych "
+    "oraz plik JSON z wynikiem dla każdej klatki."
+)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Średni Throughput", f"{avg_fps:.1f} FPS")
-    m2.metric("Wszystkie klatki", f"{total_frames}")
-    m3.metric("Klatki z alertem", f"{active_frames} ({active_frames/max(total_frames,1)*100:.1f}%)")
-    m4.metric("Maks. Confidence", f"{max_conf*100:.0f}%")
+# --- Wybór pliku ---
+source_mode = st.radio("Źródło nagrania", ["Wgraj plik", "Ścieżka lokalna"], horizontal=True)
+upload = None
+local_path = ""
+if source_mode == "Wgraj plik":
+    upload = st.file_uploader(
+        "Plik MP4",
+        type=["mp4"],
+        help="Domyślny limit Streamlit to 200 MB na plik (server.maxUploadSize).",
+    )
+else:
+    local_path = st.text_input(
+        "Ścieżka do pliku MP4",
+        placeholder="/Users/nazwa/film.mp4",
+    ).strip()
 
-    col_vid, col_json = st.columns([3, 2])
-    with col_vid:
-        st.subheader("🎥 Gotowy materiał wideo z adnotacjami")
-        if os.path.exists(out_video):
-            with open(out_video, "rb") as vf:
-                video_bytes = vf.read()
-                st.video(video_bytes)
-                st.download_button("⬇️ Pobierz wideo (MP4)", video_bytes, file_name="emergency_detected.mp4", use_container_width=True)
+sound_enabled = st.toggle("Sygnał dźwiękowy po zakończeniu analizy z alarmem", value=False)
 
-    with col_json:
-        st.subheader("📄 Inspektor klatek JSON (Per-Frame)")
-        frame_slider = st.slider("Wybierz klatkę:", 0, max(total_frames - 1, 0), 0)
-        cur = metadata[frame_slider]
-        if cur["emergency_active"]:
-            st.error(f"🚨 Klatka #{frame_slider}: AKTYWNY POJAZD UPRZYWILEJOWANY")
-        else:
-            st.info(f"Klatka #{frame_slider}: Brak alarmu")
-        st.json({"emergency_active": cur["emergency_active"], "vehicles": cur["vehicles"]})
+can_run = upload is not None or bool(local_path)
+if st.button("Uruchom analizę", type="primary", width="stretch", disabled=not can_run):
+    _run_analysis(local_path, device, upload)
 
-        with open(out_json, "rb") as jf:
-            st.download_button("⬇️ Pobierz plik JSON", jf, file_name="metadata.json", use_container_width=True)
+result = st.session_state.get("result")
 
-    st.subheader("📊 Pełny wykres zdarzeń dla całego nagrania")
-    c_chart1, c_chart2 = st.columns(2)
-    with c_chart1:
-        st.caption("Aktywność sygnału uprzywilejowanego (1 = TAK, 0 = NIE)")
-        df_alert = pd.DataFrame({
-            "Klatka": range(total_frames),
-            "Alert": [1 if f["emergency_active"] else 0 for f in metadata]
-        }).set_index("Klatka")
-        st.area_chart(df_alert, color="#FF3B30", height=200)
+# --- Stan pusty ---
+if result is None:
+    st.subheader("Jak zacząć")
+    st.markdown(
+        "1. Wgraj plik MP4 albo podaj ścieżkę do pliku na tym komputerze.\n"
+        "2. Wybierz urządzenie w panelu bocznym (CPU działa zawsze).\n"
+        "3. Kliknij „Uruchom analizę”. Czas zależy od długości nagrania i urządzenia.\n\n"
+        "Wgrywany plik może mieć najwyżej 200 MB (domyślny limit Streamlit). "
+        "Dłuższe nagrania podaj jako ścieżkę lokalną. Nagranie nie opuszcza komputera."
+    )
+    st.stop()
 
-    with c_chart2:
-        st.caption("Profil natężenia błysków stroboskopowych R/B")
-        df_strobe = pd.DataFrame({
-            "Klatka": range(total_frames),
-            "Energia R/B": [f.get("strobe_energy", 0) for f in metadata]
-        }).set_index("Klatka")
-        st.line_chart(df_strobe, color="#00C7FD", height=200)
+# --- Wynik ---
+records = result["records"]
+total = len(records)
+if total == 0:
+    st.warning("Silnik nie zwrócił żadnej klatki. Sprawdź, czy plik zawiera obraz.")
+    st.stop()
+
+alarm_idx = [i for i, r in enumerate(records) if r.get("emergency_active")]
+active = len(alarm_idx)
+lightbar_frames = sum(1 for r in records if _has_lightbar(r))
+max_conf = max((v.get("confidence", 0.0) for r in records for v in r.get("vehicles", [])), default=0.0)
+fps = result["fps"]
+frame_ms = 1000.0 / fps if fps > 0 else 0.0
+vfps = result["video_fps"]
+
+if active:
+    first = f"pierwszy w {alarm_idx[0] / vfps:.1f} s" if vfps > 0 else f"pierwszy w klatce {alarm_idx[0]}"
+    st.error(
+        f"Alarm: pojazd uprzywilejowany z włączonymi światłami w {active} z {total} klatek, {first}."
+    )
+    if st.session_state.get("alarm_pending") and sound_enabled:
+        st.audio(_beep_wav(), format="audio/wav", autoplay=True)
+else:
+    st.success(f"Brak alarmu: w {total} klatkach nie wykryto pojazdu uprzywilejowanego z włączonymi światłami.")
+st.session_state["alarm_pending"] = False
+
+backend = records[0].get("backend")
+details = f"Plik: {result['source_name']}. Silnik: {result['engine']}. Urządzenie: {result['device']}."
+if backend:
+    details += f" Backend: {backend}."
+st.caption(details)
+
+row1 = st.columns(3)
+row1[0].metric("Średni FPS potoku", f"{fps:.1f}")
+row1[1].metric("Czas na klatkę (z FPS)", f"{frame_ms:.0f} ms")
+row1[2].metric("Klatki z alarmem", f"{active} / {total}")
+row2 = st.columns(3)
+row2[0].metric("Klatki z ramką belki", f"{lightbar_frames}")
+row2[1].metric("Maks. pewność detekcji", f"{max_conf * 100:.0f}%")
+
+col_vid, col_json = st.columns([3, 2])
+with col_vid:
+    st.subheader("Wideo z ramkami")
+    st.video(result["video"])
+    st.download_button("Pobierz wideo (MP4)", result["video"],
+                       file_name="wynik.mp4", mime="video/mp4", width="stretch")
+
+with col_json:
+    st.subheader("Wynik dla wybranej klatki")
+    start = alarm_idx[0] if alarm_idx else 0
+    if total > 1:
+        number = st.slider("Numer klatki", 0, total - 1, start)
+    else:
+        number = 0
+    cur = records[number]
+    if cur.get("emergency_active"):
+        st.error(f"Klatka {number}: alarm, pojazd uprzywilejowany z włączonymi światłami.")
+        if _has_lightbar(cur):
+            st.write("W klatce jest współrzędna belki świetlnej (`lightbar_box_2d`).")
+    else:
+        st.info(f"Klatka {number}: brak alarmu.")
+    st.json({"emergency_active": cur.get("emergency_active", False),
+             "vehicles": cur.get("vehicles", [])})
+    st.download_button("Pobierz JSON dla wszystkich klatek", result["json"],
+                       file_name="wynik.json", mime="application/json", width="stretch")
+
+# --- Wykresy ---
+st.subheader("Przebieg po klatkach")
+frames = list(range(total))
+c1, c2 = st.columns(2)
+with c1:
+    st.caption(
+        f"Alarm w kolejnych klatkach (1 = alarm, 0 = brak). Alarm w {active} z {total} klatek."
+    )
+    df_alarm = pd.DataFrame({"Klatka": frames,
+                             "Alarm": [1 if r.get("emergency_active") else 0 for r in records]}
+                            ).set_index("Klatka")
+    st.area_chart(df_alarm, color=ALARM_COLOR, height=200)
+with c2:
+    has_strobe = any("strobe_energy" in r for r in records)
+    cols = {"Maks. pewność detekcji (0–1)": [
+        max((v.get("confidence", 0.0) for v in r.get("vehicles", [])), default=0.0)
+        for r in records]}
+    colors = [ACCENT_COLOR]
+    if has_strobe:
+        cols["Energia błysków (0–1)"] = [r.get("strobe_energy", 0.0) for r in records]
+        colors.append(NEUTRAL_COLOR)
+        st.caption("Pewność detekcji i energia błysków w kolejnych klatkach.")
+    else:
+        st.caption("Pewność detekcji w kolejnych klatkach (silnik nie zwraca energii błysków).")
+    df_conf = pd.DataFrame({"Klatka": frames, **cols}).set_index("Klatka")
+    st.line_chart(df_conf, color=colors, height=200)
