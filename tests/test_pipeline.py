@@ -306,6 +306,7 @@ def test_backend_auto_wg_trybu(monkeypatch):
     monkeypatch.delenv("INTEL_PIPELINE_BACKEND", raising=False)
     monkeypatch.delenv("POJAZDY_AUTO_BACKEND", raising=False)
     assert pl.auto_backend("coco") == "auto"
+    assert pl.auto_backend("pojazdy") == "openvino"  # belka na wycinkach zamiast DL Streamera
     monkeypatch.setenv("POJAZDY_AUTO_BACKEND", "auto")
     assert pl.auto_backend("pojazdy") == "auto"
     monkeypatch.setenv("INTEL_PIPELINE_BACKEND", "dlstreamer")

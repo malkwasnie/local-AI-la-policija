@@ -38,7 +38,7 @@ LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
 # Ramka belki z detektora migania (app.flash: obszar migajacych pikseli w gornej czesci ramki
 # pojazdu), gdy detektor belki nie dal ramki swiatla_wlaczone: 1 = wlaczone, 0 = wylaczone.
 # Kolejnosc zrodel: lightbar-legion (klasy 0/1) -> miganie -> detektor zapasowy (klasa 2).
-LIGHTBAR_FLASH_BOX = bool(int(_env_f("LIGHTBAR_FLASH_BOX", 0)))
+LIGHTBAR_FLASH_BOX = bool(int(_env_f("LIGHTBAR_FLASH_BOX", 1)))
 LIGHTBAR_FLASH_MIN_PX = int(_env_f("LIGHTBAR_FLASH_MIN_PX", 4))  # min. bok ramki z migania
 # Maks. wysokosc ramki z migania jako ulamek wysokosci pojazdu: wyzsza ramka to zwykle odblask
 # slonca na szybie lub karoserii, nie belka.
@@ -53,7 +53,7 @@ LIGHTBAR_ALARM_M = int(_env_f("LIGHTBAR_ALARM_M", 10))
 LIGHTBAR_ALARM_CONF = _env_f("LIGHTBAR_ALARM_CONF", 0.4)
 # Wygladzanie ramki belki: nowa detekcja tej samej klasy na tym samym miejscu (IoU >= 0,2 z poprzednia,
 # przesunieta z pojazdem) = a * nowa + (1 - a) * poprzednia. 1 = bez wygladzania.
-LIGHTBAR_EMA = _env_f("LIGHTBAR_EMA", 1.0)
+LIGHTBAR_EMA = _env_f("LIGHTBAR_EMA", 0.5)
 LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki

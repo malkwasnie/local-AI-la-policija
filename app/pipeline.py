@@ -721,14 +721,15 @@ def _openvino_detector(device: str, **kw):
 def auto_backend(mode: str | None = None) -> str:
     """Backend dla backend="auto": INTEL_PIPELINE_BACKEND, gdy ustawiona; inaczej wg trybu.
 
-    pojazdy: POJAZDY_AUTO_BACKEND (domyslnie "auto" = DL Streamer, gdy dostepny).
+    pojazdy: POJAZDY_AUTO_BACKEND (domyslnie "openvino": belka na wycinkach; "auto" = DL Streamer,
+    gdy dostepny, jak przed zmiana).
     coco: "auto" (DL Streamer, gdy dostepny, inaczej OpenVINO).
     """
     env = os.environ.get("INTEL_PIPELINE_BACKEND", "").strip().lower()
     if env:
         return env
     if get_mode(mode) == "pojazdy":
-        return os.environ.get("POJAZDY_AUTO_BACKEND", "auto").strip().lower()
+        return os.environ.get("POJAZDY_AUTO_BACKEND", "openvino").strip().lower()
     return "auto"
 
 

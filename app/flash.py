@@ -61,7 +61,7 @@ COLORS = ("red", "blue", "white")
 # Sygnaly czerwonego i niebieskiego takze osobno dla lewej i prawej polowy obszaru:
 # belki LED migaja naprzemiennie lewa/prawa (suma w calym obszarze prawie stala), a mala
 # belka w duzym obszarze ma za mala amplitude. 1 = wlaczone, 0 = tylko caly obszar.
-FLASH_HALVES = bool(int(_env_f("FLASH_HALVES", 0)))
+FLASH_HALVES = bool(int(_env_f("FLASH_HALVES", 1)))
 HALF_COLORS = ("red", "blue")
 
 
