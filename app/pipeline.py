@@ -42,6 +42,8 @@ LIGHTBAR_ON_BOOST_CONF = _env_f("LIGHTBAR_ON_BOOST_CONF", 0.5)
 LIGHTBAR_BOOST = _env_f("LIGHTBAR_BOOST", 0.15)
 LIGHTBAR_OFF_PENALTY = _env_f("LIGHTBAR_OFF_PENALTY", 0.2)
 LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
+DEBUG = bool(os.environ.get("DEBUG_FLASH"))
+FLASH_ON = _env_f("FLASH_ON", 0.5)  # prog score migania dla jednej klatki
 
 
 # ---------------------------------------------------------------- modele i urzadzenie
@@ -53,10 +55,14 @@ def is_openvino_path(path: str) -> bool:
 
 
 def resolve_device(device: str, openvino: bool) -> str:
-    """Nazwa urzadzenia dla ultralytics: intel:cpu/gpu/npu dla OpenVINO, inaczej cpu/mps."""
+    """Nazwa urzadzenia dla ultralytics.
+
+    OpenVINO (ultralytics >= 8.4): cpu -> CPU, xpu -> iGPU Intela, npu -> NPU (dawne intel:gpu).
+    PyTorch: cpu, mps na Macu, cuda 0 gdzie indziej.
+    """
     d = device.upper()
     if openvino:
-        return f"intel:{d.lower()}"
+        return {"CPU": "cpu", "GPU": "xpu", "NPU": "npu"}[d]
     if d == "GPU":
         if platform.system() == "Darwin":
             return "mps"
@@ -178,6 +184,64 @@ def assign_lightbars(vehicle_boxes: dict[int, list[float]], lb_dets: list[tuple[
     return out
 
 
+def iou(a, b) -> float:
+    ix1, iy1, ix2, iy2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def touches_edge(box, shape, margin: int = 3) -> bool:
+    H, W = shape[:2]
+    return box[0] <= margin or box[2] >= W - margin
+
+
+def suppress_overlaps(cands: dict[int, tuple]) -> set[int]:
+    """Tlumi pojazd, ktory "miga" tylko dlatego, ze jego ramka zaslania inny pojazd ze swiatlami.
+
+    cands: {tid: (box, peak|None, score)}, peak = punkt najwiekszej zmiennosci (x, y).
+    Gdy punkt migania pojazdu A lezy w ramce mniejszego pojazdu B, swiatlo nalezy do B
+    (np. karetka za autem, ktorego ramka ja obejmuje), wiec A jest tlumiony.
+    """
+    out: set[int] = set()
+    for ta, (ba, pa, sa) in cands.items():
+        if sa < FLASH_ON or pa is None:
+            continue
+        area_a = (ba[2] - ba[0]) * (ba[3] - ba[1])
+        for tb, (bb, _, _) in cands.items():
+            if tb == ta:
+                continue
+            area_b = (bb[2] - bb[0]) * (bb[3] - bb[1])
+            if area_b < 0.7 * area_a and bb[0] <= pa[0] <= bb[2] and bb[1] <= pa[1] <= bb[3]:
+                out.add(ta)
+                break
+    return out
+
+
+def dedupe_active(active: dict[int, dict], max_iou: float = 0.6) -> dict[int, dict]:
+    """Dwa tracki na tym samym pojezdzie (podwojna detekcja YOLO): zostaje pewniejszy."""
+    keep: dict[int, dict] = {}
+    for tid, v in sorted(active.items(), key=lambda kv: -kv[1]["confidence"]):
+        if all(iou(v["box_2d"], k["box_2d"]) <= max_iou for k in keep.values()):
+            keep[tid] = v
+    return keep
+
+
+def match_lost_tracks(tracks: dict[int, list[float]], hyst: "Hysteresis", frame: int) -> dict[int, int]:
+    """Nowe numery trackow, ktore pokrywaja sie (IoU > 0,3) z niedawno zgubionym trackiem."""
+    out: dict[int, int] = {}
+    lost = {t: st for t, st in hyst.states.items()
+            if t not in tracks and st.last_box and frame - st.last_seen <= hyst.off_frames}
+    for tid, box in tracks.items():
+        if tid in hyst.states or not lost:
+            continue
+        best = max(lost, key=lambda t: iou(box, lost[t].last_box))
+        if iou(box, lost[best].last_box) > 0.3:
+            out[tid] = best
+            del lost[best]
+    return out
+
+
 # ---------------------------------------------------------------- rysowanie
 
 
@@ -264,7 +328,14 @@ def run(args) -> dict:
             for tid, (box, cls, conf) in assign_lightbars(tracks, dets).items():
                 lb_mem[tid] = (box, cls, conf, n, tracks[tid])
 
-        active: dict[int, dict] = {}
+        # Zmiana numeru tracku przez ByteTrack: nowy track przejmuje historie zgubionego.
+        for new_tid, old_tid in match_lost_tracks(tracks, hyst, n).items():
+            flash.inherit(old_tid, new_tid)
+            hyst.states[new_tid] = hyst.states.pop(old_tid)
+            if old_tid in lb_mem:
+                lb_mem[new_tid] = lb_mem.pop(old_tid)
+
+        cands: dict[int, tuple] = {}
         for tid, box in tracks.items():
             roi_box = candidate_roi(box, frame.shape)
             if roi_box is None:
@@ -285,15 +356,26 @@ def run(args) -> dict:
                     score = max(0.0, score - LIGHTBAR_OFF_PENALTY)
                 if mcls == 0:
                     lb_box = det_box
-            flashing = score >= 0.5
+            # Pojazd uciety przez krawedz kadru: ksztalt obszaru zmienia sie z klatki na klatke.
+            if touches_edge(box, frame.shape):
+                score = min(score, 0.49)
+            if DEBUG and fr.score > 0:
+                print(f"dbg f={n} t={tid} s={score:.2f} " + " ".join(f"{k}={v:.2f}" for k, v in fr.per_color.items()) + f" peak={fr.peak} box={_ibox(box)}", file=sys.stderr)
+            cands[tid] = (box, lb_box, score, roi_box, fr.peak)
+
+        suppressed = suppress_overlaps({t: (c[0], c[4], c[2]) for t, c in cands.items()})
+        suppressed |= flash.reflections([t for t, c in cands.items() if c[2] >= FLASH_ON])
+        active: dict[int, dict] = {}
+        for tid, (box, lb_box, score, roi_box, _) in cands.items():
+            flashing = score >= FLASH_ON and tid not in suppressed
             is_active = hyst.update(tid, n, flashing)
             st = hyst.states[tid]
             st.last_box = _ibox(box)
-            if lb_box is not None:
+            if lb_box is not None and flashing:
                 st.last_lightbar = _ibox(lb_box)
             if flashing:
                 st.last_conf = combine_confidence(score, confs[tid])
-            if is_active:
+            if is_active and tid not in suppressed:
                 active[tid] = {
                     "confidence": st.last_conf,
                     "box_2d": box,
@@ -302,6 +384,7 @@ def run(args) -> dict:
         for tid, st in hyst.held(n, set(tracks)):
             active[tid] = {"confidence": st.last_conf, "box_2d": st.last_box,
                            "lightbar_box_2d": st.last_lightbar or st.last_box}
+        active = dedupe_active(active)
         flash.step(max_age_frames=hyst.off_frames * 2)
 
         rec = build_record(n, list(active.values()))

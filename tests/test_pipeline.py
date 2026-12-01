@@ -44,3 +44,31 @@ def test_przypisanie_lightbara_do_gornej_czesci():
     out = assign_lightbars(vehicles, dets)
     assert set(out) == {1}
     assert out[1][1] == 0
+
+
+def test_tlumienie_pojazdu_zaslaniajacego_migajacy():
+    from app.pipeline import suppress_overlaps
+
+    karetka = ([400, 100, 600, 400], (500, 120), 0.8)
+    # Auto z przodu: duza ramka obejmuje karetke, "miga" ten sam obszar.
+    auto = ([300, 250, 900, 700], (510, 280), 0.7)
+    assert suppress_overlaps({1: karetka, 2: auto}) == {2}
+
+
+def test_przejecie_historii_po_zmianie_numeru():
+    from app.pipeline import Hysteresis, match_lost_tracks
+
+    h = Hysteresis(on_frames=1, off_frames=10)
+    h.update(5, 0, True)
+    h.states[5].last_box = [100, 100, 200, 200]
+    assert match_lost_tracks({9: [105, 102, 205, 203]}, h, 3) == {9: 5}
+    assert match_lost_tracks({9: [500, 500, 600, 600]}, h, 3) == {}
+
+
+def test_podwojna_detekcja_jednego_pojazdu():
+    from app.pipeline import dedupe_active
+
+    a = {"confidence": 0.9, "box_2d": [100, 100, 300, 300], "lightbar_box_2d": [0, 0, 1, 1]}
+    b = {"confidence": 0.7, "box_2d": [105, 98, 302, 305], "lightbar_box_2d": [0, 0, 1, 1]}
+    c = {"confidence": 0.6, "box_2d": [500, 100, 700, 300], "lightbar_box_2d": [0, 0, 1, 1]}
+    assert set(dedupe_active({1: a, 2: b, 3: c})) == {1, 3}
