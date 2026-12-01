@@ -6,9 +6,12 @@ Potok (skrypt `start-dlstreamer.sh` w korzeniu repo, natywnie albo w Dockerze `i
       ! gvatrack ! gvametaconvert add-empty-results=true
       ! gvametapublish method=file file-format=json-lines
 
-Skrypt jest uruchamiany osobno dla kazdego modelu: pojazdy COCO (yolo11n, z gvatrack daje
-numery trackow), lightbar (2 klasy) i typ sluzby (5 klas). Kazdy przebieg daje JSONL, wiersz
-na klatke. Osobne przebiegi, bo `label_id` z kilku gvadetect w jednym potoku nakladaja sie
+Skrypt jest uruchamiany osobno dla kazdego modelu. Tryb pojazdy (domyslny, POJAZDY_TRYB):
+`pojazdy-legion` z gvatrack (5 klas, klasa = glos typu tracku) i lightbar (2 klasy) na calej
+klatce; Decider przypisuje belke tylko do trackow sluzb. Wycinki pod detektor belki nie sa
+robione (wymagaloby gvadetect inference-region=roi-list w jednym potoku, skryptu nie zmieniamy).
+Tryb coco: pojazdy COCO (yolo11n), lightbar i typ sluzby (5 klas). Kazdy przebieg daje JSONL,
+wiersz na klatke. Osobne przebiegi, bo `label_id` z kilku gvadetect w jednym potoku nakladaja sie
 (klasa 0 to `person`, `swiatla_wlaczone` i `policja`), a skryptu nie zmieniamy.
 
 Klatki do detektora migania i do rysowania czyta dalej cv2 w `app.pipeline.process_video`;
@@ -26,7 +29,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-from app.pipeline import LIGHTBAR_CONF, ROOT, SERVICE_CONF, VEHICLE_CLASSES, VEHICLE_CONF, find_model
+from app.pipeline import (
+    LIGHTBAR_CONF,
+    ROOT,
+    SERVICE_CONF,
+    VEHICLE_CLASSES,
+    VEHICLE_CONF,
+    check_model_metadata,
+    find_model,
+    get_mode,
+)
 
 SCRIPT = ROOT / "start-dlstreamer.sh"
 SETUP = Path("/opt/intel/dlstreamer/scripts/setup_dls_env.sh")
@@ -103,16 +115,21 @@ def parse_jsonl(path: str | Path, fps: float | None = None, width: int | None = 
 class DLStreamerDetector:
     """Zrodlo detekcji dla `app.pipeline.analyze` z gotowych JSONL (bez GStreamera w petli).
 
-    vehicles: klatki z modelu COCO (klasy VEHICLE_CLASSES, id z gvatrack jako numer tracku).
-    lightbar, service: klatki z modeli pomocniczych albo None (detektor nie uzywany).
+    mode "coco": vehicles z modelu COCO (klasy VEHICLE_CLASSES, id z gvatrack jako numer tracku),
+    service: klatki z detektora typu albo None.
+    mode "pojazdy": vehicles z `pojazdy-legion` (klasy 0-4), klasa obiektu idzie jako glos typu
+    tracku ({track_id: (klasa, pewnosc)}); service ignorowane.
+    lightbar: klatki z detektora belki (cala klatka) albo None.
     """
 
     name = "DL Streamer"
 
     def __init__(self, vehicles: dict[int, list[Obj]], lightbar: dict[int, list[Obj]] | None = None,
-                 service: dict[int, list[Obj]] | None = None):
+                 service: dict[int, list[Obj]] | None = None, mode: str = "coco"):
         self.vehicles, self.lightbar, self.service = vehicles, lightbar, service
-        self.use_service = service is not None
+        self.mode = mode
+        self.use_service = service is not None or mode == "pojazdy"
+        self.lightbar_calls = 0
 
     @staticmethod
     def _dets(frames: dict[int, list[Obj]] | None, n: int, conf: float):
@@ -123,14 +140,18 @@ class DLStreamerDetector:
     def __call__(self, frame, n: int):
         tracks: dict[int, list[float]] = {}
         confs: dict[int, float] = {}
+        classes: dict[int, tuple[int, float]] = {}
+        allowed = range(5) if self.mode == "pojazdy" else VEHICLE_CLASSES
         for j, (box, cls, c, oid) in enumerate(self.vehicles.get(n, [])):
-            if cls not in VEHICLE_CLASSES or c < VEHICLE_CONF:
+            if cls not in allowed or c < VEHICLE_CONF:
                 continue
             tid = int(oid) if oid is not None else NO_ID_BASE + j
             if tid not in tracks or c > confs[tid]:
-                tracks[tid], confs[tid] = box, c
+                tracks[tid], confs[tid], classes[tid] = box, c, (cls, c)
         if not tracks:  # jak przy ultralytics: detektory pomocnicze tylko przy pojazdach
             return tracks, confs, None, None
+        if self.mode == "pojazdy":
+            return tracks, confs, self._dets(self.lightbar, n, LIGHTBAR_CONF), classes
         return (tracks, confs, self._dets(self.lightbar, n, LIGHTBAR_CONF),
                 self._dets(self.service, n, SERVICE_CONF))
 
@@ -158,10 +179,20 @@ def run_script(video: str, model: str | Path, out_jsonl: str | Path, device: str
 
 
 def run_detector(video: str, device: str, fps: float, width: int, height: int, mode: str = "native",
-                 workdir: str | Path | None = None) -> DLStreamerDetector:
-    """Uruchamia potok dla modelu pojazdow, lightbara i typu sluzby; zwraca DLStreamerDetector."""
-    models = {"vehicle": find_model("vehicle"), "lightbar": find_model("lightbar", required=False),
-              "service": find_model("service", required=False)}
+                 workdir: str | Path | None = None, tryb: str | None = None) -> DLStreamerDetector:
+    """Uruchamia potok dla modeli trybu (get_mode); zwraca DLStreamerDetector.
+
+    pojazdy: pojazdy-legion (sledzenie i typ) + lightbar. coco: COCO yolo11n + lightbar + typ sluzby.
+    """
+    tryb = get_mode(tryb)
+    if tryb == "pojazdy":
+        models = {"vehicle": find_model("vehicle"), "lightbar": find_model("lightbar"), "service": None}
+    else:
+        models = {"vehicle": find_model("coco"), "lightbar": find_model("lightbar", required=False),
+                  "service": find_model("service", required=False)}
+    for kind, path in models.items():
+        if path is not None:
+            check_model_metadata(path, "coco" if kind == "vehicle" and tryb == "coco" else kind)
     with tempfile.TemporaryDirectory(dir=workdir) as tmp:
         frames: dict[str, dict[int, list[Obj]] | None] = {}
         for kind, path in models.items():
@@ -170,4 +201,4 @@ def run_detector(video: str, device: str, fps: float, width: int, height: int, m
                 continue
             out = run_script(video, path, Path(tmp) / f"{kind}.jsonl", device, mode)
             frames[kind] = parse_jsonl(out, fps, width, height)
-    return DLStreamerDetector(frames["vehicle"], frames["lightbar"], frames["service"])
+    return DLStreamerDetector(frames["vehicle"], frames["lightbar"], frames["service"], mode=tryb)

@@ -105,3 +105,14 @@ def test_uruchomienie_skryptu_kuby(tmp_path, monkeypatch):
     assert cmd[:3] == ["bash", str(dls.SCRIPT), "--docker"]
     assert cmd[4].endswith("best.xml") and cmd[-1] == "AUTO"
     assert parse_jsonl(out)[0][0][3] == 1
+
+
+def test_detektor_tryb_pojazdy_klasy_jako_glosy(tmp_path):
+    """pojazdy-legion w DL Streamer: wszystkie klasy 0-4 sa trackami, klasa idzie jako glos typu."""
+    frames = parse_jsonl(_write(tmp_path, SAMPLE), fps=30)
+    det = DLStreamerDetector(frames, lightbar={2: [([200, 95, 280, 110], 0, 0.7, None)]}, mode="pojazdy")
+    assert det.use_service and det.mode == "pojazdy"
+    tracks, confs, lb, classes = det(None, 2)
+    assert set(tracks) == {5, 1}  # klasa 7 poza 0-4 odrzucona
+    assert classes == {5: (0, 0.9), 1: (2, 0.77)}
+    assert lb == [([200, 95, 280, 110], 0, 0.7)]

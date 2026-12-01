@@ -5,6 +5,11 @@ import json
 from app.pipeline import Hysteresis, assign_lightbars, build_record
 
 
+def test_rekord_bez_belki_pomija_pole():
+    rec = build_record(3, [{"confidence": 0.5, "box_2d": [1, 2, 3, 4], "lightbar_box_2d": None}])
+    assert rec["vehicles"] == [{"confidence": 0.5, "box_2d": [1, 2, 3, 4]}]
+
+
 def test_rekord_bez_alarmu():
     rec = build_record(5, [])
     assert rec == {"frame": 5, "emergency_active": False, "vehicles": []}
@@ -176,7 +181,7 @@ def test_process_video_callbacki_json_i_wideo(tmp_path):
     assert any(m["emergency_active"] for m in meta)
     assert max(m["strobe_energy"] for m in meta) >= 0.5
     on = next(m for m in meta if m["emergency_active"])
-    assert list(on["vehicles"][0]) == ["confidence", "box_2d", "lightbar_box_2d"]
+    assert list(on["vehicles"][0]) == ["confidence", "box_2d"]  # bez detektora belki pole pominiete
 
     data = json.loads((tmp_path / "wyj.json").read_text())
     assert isinstance(data, list) and len(data) == 60
@@ -223,3 +228,151 @@ def test_urzadzenie_auto():
     assert resolve_device("GPU", True) == "xpu"
     assert resolve_device("npu", True) == "npu"
     assert resolve_device("CPU", False) == "cpu"
+
+
+# ---------------------------------------------------------------- tryb pojazdy: wycinki, przelacznik, modele
+
+
+def test_powiekszenie_ramki_i_przyciecie_przy_krawedzi():
+    from app.pipeline import expand_box
+
+    assert expand_box([100, 100, 300, 200], 1000, 1000, 0.15) == [85, 92, 315, 208]
+    # Przy krawedzi kadru: przyciete do 0 i do W/H.
+    assert expand_box([0, 5, 200, 100], 210, 105, 0.15) == [0, 0, 210, 105]
+
+
+def test_mapowanie_wycinek_na_klatke():
+    from app.pipeline import crop_to_frame
+
+    assert crop_to_frame([([10, 5, 50, 20], 0, 0.8)], [85, 92, 315, 208]) == [([95, 97, 135, 112], 0, 0.8)]
+
+
+class _FakeBoxes:
+    def __init__(self, rows):
+        import torch
+
+        t = torch.tensor
+        self.xyxy = t([r[0] for r in rows], dtype=torch.float32).reshape(-1, 4)
+        self.id = t([r[1] for r in rows]) if rows else None
+        self.cls = t([float(r[2]) for r in rows])
+        self.conf = t([r[3] for r in rows])
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self.boxes = _FakeBoxes(rows)
+
+
+def _fake_pojazdy(cls: int, lb_hits=True):
+    """PojazdyDetector bez modeli: jeden pojazd klasy `cls`, belka w gornej czesci wycinka."""
+    from app.pipeline import PojazdyDetector
+
+    det = PojazdyDetector.__new__(PojazdyDetector)
+    det.name, det.device, det.lightbar_calls = "test", "cpu", 0
+    det.crops = []
+    det.track = lambda frame: _FakeResult([(BOX, 1, cls, 0.9)])
+
+    def predict(crop):
+        det.crops.append(crop.shape)
+        # Wycinek zaczyna sie w (68, 49): belka w pikselach wycinka -> klatka [110, 66, 210, 86].
+        return [([42, 17, 142, 37], 0, 0.9)] if lb_hits else []
+
+    det.predict_lightbar = predict
+    return det
+
+
+def test_process_video_tryb_pojazdy_sluzba(tmp_path):
+    from app.pipeline import process_video
+
+    src = _synthetic_mp4(tmp_path / "wej.mp4")
+    progress = []
+    det = _fake_pojazdy(2)
+    meta, _ = process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), detector=det,
+                            progress_callback=progress.append)
+    # Wycinek: BOX [80,60,240,200] powiekszony o 15% -> [68, 49, 252, 210].
+    assert det.crops and det.crops[0] == (210 - 49, 252 - 68, 3)
+    assert det.lightbar_calls == 30  # co LIGHTBAR_EVERY=2 klatki
+    on = [m for m in meta if m["emergency_active"]]
+    assert on and on[0]["vehicles"][0]["lightbar_box_2d"] == [110, 66, 210, 86]
+    assert progress[0] == 0.0 and progress[-1] == 1.0 and progress == sorted(progress)
+    data = json.loads((tmp_path / "o.json").read_text())
+    assert all(list(r) == ["emergency_active", "vehicles"] for r in data)
+    for r in data:
+        assert r["emergency_active"] == bool(r["vehicles"])
+        for v in r["vehicles"]:
+            assert set(v) <= {"confidence", "box_2d", "lightbar_box_2d"} and {"confidence", "box_2d"} <= set(v)
+            assert 0 <= v["confidence"] <= 1 and len(v["box_2d"]) == 4
+
+
+def test_process_video_tryb_pojazdy_zwykly_bez_alarmu_i_bez_belki(tmp_path):
+    from app.pipeline import process_video
+
+    src = _synthetic_mp4(tmp_path / "wej.mp4")
+    det = _fake_pojazdy(4)
+    meta, _ = process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), detector=det)
+    assert det.lightbar_calls == 0 and det.crops == []
+    assert not any(m["emergency_active"] for m in meta)
+
+
+def test_process_video_sluzba_bez_belki_pomija_pole(tmp_path):
+    from app.pipeline import process_video
+
+    src = _synthetic_mp4(tmp_path / "wej.mp4")
+    meta, _ = process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"),
+                            detector=_fake_pojazdy(0, lb_hits=False))
+    on = [m for m in meta if m["emergency_active"]]
+    assert on and all("lightbar_box_2d" not in v for m in on for v in m["vehicles"])
+
+
+def test_przelacznik_trybu_wybiera_detektor(monkeypatch):
+    import app.pipeline as pl
+
+    loaded = []
+    monkeypatch.setattr(pl, "load_model", lambda path, dev, ov, kind=None: (loaded.append((path, kind)) or object(), "cpu"))
+    monkeypatch.setattr(pl, "find_model", lambda kind, required=True, root=None: f"/m/{kind}")
+    monkeypatch.delenv("POJAZDY_TRYB", raising=False)
+    assert isinstance(pl.build_detector(None, "CPU"), pl.PojazdyDetector)
+    assert loaded == [("/m/vehicle", "vehicle"), ("/m/lightbar", "lightbar")]
+    monkeypatch.setenv("POJAZDY_TRYB", "coco")
+    loaded.clear()
+    det = pl.build_detector(None, "CPU")
+    assert isinstance(det, pl.CocoDetector) and det.mode == "coco"
+    assert loaded[0] == ("/m/coco", "coco")
+    assert isinstance(pl.build_detector("pojazdy", "CPU"), pl.PojazdyDetector)  # argument wygrywa
+    monkeypatch.setenv("POJAZDY_TRYB", "xyz")
+    with pytest.raises(ValueError, match="POJAZDY_TRYB"):
+        pl.get_mode()
+
+
+def _meta(d, names, imgsz=640):
+    d.mkdir(parents=True)
+    lines = ["imgsz:", f"- {imgsz}", f"- {imgsz}", "names:"] + [f"  {i}: k{i}" for i in range(names)]
+    (d / "metadata.yaml").write_text("\n".join(lines) + "\n")
+    return d
+
+
+def test_metadata_modelu(tmp_path):
+    from app.pipeline import ROOT, check_model_metadata, read_metadata
+
+    assert len(check_model_metadata(_meta(tmp_path / "p_openvino_model", 5), "vehicle")["names"]) == 5
+    assert check_model_metadata(_meta(tmp_path / "l_openvino_model", 2), "lightbar")
+    with pytest.raises(ValueError, match="oczekiwano 5"):
+        check_model_metadata(_meta(tmp_path / "zly_openvino_model", 4), "vehicle")
+    with pytest.raises(ValueError, match="imgsz"):
+        check_model_metadata(_meta(tmp_path / "m_openvino_model", 2, imgsz=512), "lightbar")
+    with pytest.raises(FileNotFoundError, match="metadata.yaml"):
+        (tmp_path / "pusty_openvino_model").mkdir()
+        check_model_metadata(tmp_path / "pusty_openvino_model", "lightbar")
+    assert check_model_metadata(tmp_path / "x.pt", "vehicle") is None
+    # Prawdziwe metadata.yaml z models/ (gdy sa lokalnie).
+    real = ROOT / "models" / "pojazdy-legion-n640-20261201_openvino_model" / "metadata.yaml"
+    if real.exists():
+        assert read_metadata(real)["names"][4] == "zwykly" and read_metadata(real)["imgsz"] == [640, 640]
+
+
+def test_brak_modelu_pojazdy_czytelny_blad(tmp_path, monkeypatch):
+    from app.pipeline import find_model
+
+    monkeypatch.delenv("VEHICLE_MODEL", raising=False)
+    with pytest.raises(FileNotFoundError, match="pojazdy-legion-n640-20261201_openvino_model"):
+        find_model("vehicle", root=tmp_path / "repo")

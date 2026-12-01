@@ -1,9 +1,13 @@
 """Pipeline wideo: aktywne pojazdy uprzywilejowane (YOLO + ByteTrack + detektor migania).
 
+Tryby (zmienna POJAZDY_TRYB albo --tryb):
+    pojazdy (domyslny): sledzenie na detektorze `pojazdy-legion` (5 klas), typ tracku z glosowania,
+        detektor belki tylko na wycinkach trackow sluzb (klasy 0-3).
+    coco (zapas): sledzenie na COCO yolo11n, detektor belki i sluzb na calej klatce, jak przed zmiana.
+
 Uzycie:
     uv run python -m app.pipeline WIDEO.mp4 --out wynik.mp4 --json wynik.jsonl \
-        [--device AUTO|CPU|GPU|NPU] [--lightbar SCIEZKA.onnx|.pt|katalog_openvino] \
-        [--vehicle-model yolo11n.pt|katalog_openvino] [--openvino]
+        [--device AUTO|CPU|GPU|NPU] [--tryb pojazdy|coco] [--openvino]
 
 Z Pythona (interfejs Streamlit `app.py`, `run_cli.py`):
     metadata, avg_fps = process_video(wejscie.mp4, wynik.mp4, wynik.json, device="AUTO")
@@ -48,8 +52,11 @@ def _env_f(name: str, default: float) -> float:
     return float(os.environ.get(name, default))
 
 
-# Klasy COCO pojazdow: car, motorcycle, bus, truck.
+# Klasy COCO pojazdow (tryb coco): car, motorcycle, bus, truck.
 VEHICLE_CLASSES = [2, 3, 5, 7]
+# Wycinek do detektora belki: ramka tracku powiekszona o 15% (po 7,5% z kazdej strony).
+LIGHTBAR_CROP_EXPAND = _env_f("LIGHTBAR_CROP_EXPAND", 0.15)
+MODES = ("pojazdy", "coco")
 VEHICLE_CONF = _env_f("VEHICLE_CONF", 0.25)
 IMGSZ = int(_env_f("IMGSZ", 640))
 # Detektor lightbara: co ile klatek i prog pewnosci.
@@ -64,11 +71,17 @@ SERVICE_CONF = _env_f("SERVICE_CONF", 0.25)
 
 ROOT = Path(__file__).resolve().parent.parent
 # Domyslne modele (format OpenVINO, bez pobierania): zmienna srodowiskowa -> models/ -> ../modele-lightbar/.
+# vehicle: detektor sledzacy trybu pojazdy; coco: detektor sledzacy trybu coco;
+# service: detektor typu na calej klatce w trybie coco (ten sam model co vehicle).
 DEFAULT_MODELS = {
-    "vehicle": ("VEHICLE_MODEL", "yolo11n_openvino_model"),
+    "vehicle": ("VEHICLE_MODEL", "pojazdy-legion-n640-20261201_openvino_model"),
     "lightbar": ("LIGHTBAR_MODEL", "lightbar-legion-n640-20261201_openvino_model"),
     "service": ("SERVICE_MODEL", "pojazdy-legion-n640-20261201_openvino_model"),
+    "coco": ("COCO_MODEL", "yolo11n_openvino_model"),
 }
+# Oczekiwana liczba klas i rozmiar wejscia (sprawdzane w metadata.yaml i po wczytaniu modelu).
+EXPECTED_CLASSES = {"vehicle": 5, "service": 5, "lightbar": 2, "coco": 80}
+EXPECTED_IMGSZ = 640
 DEVICES = ("AUTO", "CPU", "GPU", "NPU")
 
 
@@ -100,6 +113,82 @@ def find_model(kind: str, required: bool = True, root: Path | None = None) -> st
         f"Brak modelu {kind} ({name}). Sprawdzone: {', '.join(str(p) for p in checked)}. "
         f"Ustaw {env}=sciezka albo skopiuj katalog do models/. Modele nie sa pobierane z sieci."
     )
+
+
+def get_mode(mode: str | None = None) -> str:
+    """Tryb silnika: argument, inaczej zmienna POJAZDY_TRYB, inaczej "pojazdy"."""
+    m = (mode or os.environ.get("POJAZDY_TRYB") or "pojazdy").strip().lower()
+    if m not in MODES:
+        raise ValueError(f"Nieznany tryb {m!r} (POJAZDY_TRYB): {', '.join(MODES)}.")
+    return m
+
+
+def _metadata_file(path: str | Path) -> Path | None:
+    p = Path(path)
+    if p.is_dir():
+        return p / "metadata.yaml"
+    if p.suffix == ".xml":
+        return p.parent / "metadata.yaml"
+    return None
+
+
+def read_metadata(f: Path) -> dict:
+    """Pola `imgsz` (lista albo liczba) i `names` ({id: nazwa}) z metadata.yaml eksportu ultralytics.
+
+    Wlasny parser tych dwoch pol: PyYAML nie jest w zaleznosciach projektu.
+    """
+    meta: dict = {}
+    key = None
+    for line in f.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith((" ", "-")):
+            k, _, v = line.partition(":")
+            key = k.strip()
+            v = v.strip()
+            if key == "imgsz":
+                meta["imgsz"] = int(v) if v else []
+            elif key == "names":
+                meta["names"] = {}
+            continue
+        item = line.strip()
+        if key == "imgsz" and item.startswith("-"):
+            meta["imgsz"].append(int(item[1:].strip()))
+        elif key == "names" and ":" in item:
+            i, _, name = item.partition(":")
+            meta["names"][int(i)] = name.strip().strip("'\"")
+    return meta
+
+
+def check_model_metadata(path: str | Path, kind: str) -> dict | None:
+    """Sprawdza metadata.yaml modelu OpenVINO: liczba klas (`names`) i `imgsz` 640.
+
+    Dla .pt/.onnx bez metadata.yaml nic nie robi (klasy sa sprawdzane po wczytaniu, check_names).
+    Zwraca wczytane metadane albo None. Niezgodnosc: ValueError z nazwa pliku i oczekiwaniami.
+    """
+    f = _metadata_file(path)
+    if f is None or not f.exists():
+        if f is not None:
+            raise FileNotFoundError(f"Brak {f}: katalog modelu OpenVINO bez metadata.yaml.")
+        return None
+    meta = read_metadata(f)
+    names = meta.get("names") or {}
+    want = EXPECTED_CLASSES[kind]
+    if len(names) != want:
+        raise ValueError(f"{f}: model {kind} ma {len(names)} klas ({list(names.values())[:6]}), "
+                         f"oczekiwano {want}. Zly model w {DEFAULT_MODELS[kind][0]}?")
+    imgsz = meta.get("imgsz")
+    sizes = imgsz if isinstance(imgsz, list) else [imgsz]
+    if any(int(v) != EXPECTED_IMGSZ for v in sizes if v is not None) or imgsz is None:
+        raise ValueError(f"{f}: imgsz={imgsz}, oczekiwano {EXPECTED_IMGSZ}x{EXPECTED_IMGSZ}.")
+    return meta
+
+
+def check_names(model, path: str, kind: str) -> None:
+    """Liczba klas wczytanego modelu (dotyczy tez .pt/.onnx bez metadata.yaml)."""
+    names = getattr(model, "names", None)
+    if names is not None and len(names) != EXPECTED_CLASSES[kind]:
+        raise ValueError(f"{path}: model {kind} ma {len(names)} klas, oczekiwano {EXPECTED_CLASSES[kind]}.")
 
 
 def is_openvino_path(path: str) -> bool:
@@ -138,15 +227,36 @@ def export_openvino(pt_path: str) -> str:
     return str(ov_dir)
 
 
-def load_model(path: str, device: str, openvino_flag: bool):
-    """Zwraca (model, device_str). OpenVINO: katalog *_openvino_model albo --openvino z .pt."""
+def load_model(path: str, device: str, openvino_flag: bool, kind: str | None = None):
+    """Zwraca (model, device_str). OpenVINO: katalog *_openvino_model albo --openvino z .pt.
+
+    kind (vehicle, lightbar, service, coco): sprawdzenie metadata.yaml i liczby klas.
+    """
     from ultralytics import YOLO
 
     if openvino_flag and path.endswith(".pt"):
         path = export_openvino(path)
     ov = is_openvino_path(path)
+    if kind:
+        check_model_metadata(path, kind)
     model = YOLO(path, task="detect")
+    if kind:
+        check_names(model, path, kind)
     return model, resolve_device(device, ov)
+
+
+def expand_box(box, width: int, height: int, frac: float = LIGHTBAR_CROP_EXPAND) -> list[int]:
+    """Ramka powiekszona o `frac` szerokosci i wysokosci (po polowie z kazdej strony), w kadrze."""
+    x1, y1, x2, y2 = (float(v) for v in box)
+    dx, dy = (x2 - x1) * frac / 2, (y2 - y1) * frac / 2
+    return [max(0, int(x1 - dx)), max(0, int(y1 - dy)),
+            min(width, int(round(x2 + dx))), min(height, int(round(y2 + dy)))]
+
+
+def crop_to_frame(dets, crop_box) -> list[tuple[list[float], int, float]]:
+    """Detekcje z wycinka (box w pikselach wycinka) -> piksele klatki."""
+    ox, oy = crop_box[0], crop_box[1]
+    return [([b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy], cls, conf) for b, cls, conf in dets]
 
 
 def _dets(result) -> list[tuple[list[float], int, float]]:
@@ -159,21 +269,25 @@ def _dets(result) -> list[tuple[list[float], int, float]]:
 FrameDets = tuple[dict[int, list[float]], dict[int, float], list | None, list | None]
 
 
-class UltralyticsDetector:
-    """Detektory przez ultralytics (OpenVINO albo PyTorch): pojazdy + ByteTrack, lightbar, sluzby.
+class CocoDetector:
+    """Tryb coco (zapas): COCO yolo11n + ByteTrack, detektor belki i sluzb na calej klatce.
 
     Wywolanie `det(frame, n)` zwraca FrameDets dla klatki n. Detektory pomocnicze dzialaja
     co LIGHTBAR_EVERY / SERVICE_EVERY klatek i tylko gdy sa pojazdy (inaczej None).
     """
 
+    mode = "coco"
+
     def __init__(self, vehicle_model: str, lightbar: str | None, service_model: str | None,
                  device: str, openvino: bool):
-        self.vmodel, self.vdev = load_model(vehicle_model, device, openvino)
-        self.lmodel, self.ldev = load_model(lightbar, device, openvino) if lightbar else (None, None)
-        self.smodel, self.sdev = load_model(service_model, device, openvino) if service_model else (None, None)
+        self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "coco")
+        self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar") if lightbar else (None, None)
+        self.smodel, self.sdev = (load_model(service_model, device, openvino, "service")
+                                  if service_model else (None, None))
         self.use_service = self.smodel is not None
         self.device = self.vdev
         self.name = "OpenVINO" if is_openvino_path(vehicle_model) or openvino else "PyTorch"
+        self.lightbar_calls = 0  # liczba wywolan detektora belki (do pomiarow)
 
     def __call__(self, frame, n: int) -> FrameDets:
         res = self.vmodel.track(
@@ -191,6 +305,7 @@ class UltralyticsDetector:
         # Detektory pomocnicze tylko co N klatek i gdy sa pojazdy; None = nie uruchamiany.
         lb_dets = None
         if self.lmodel is not None and n % LIGHTBAR_EVERY == 0 and tracks:
+            self.lightbar_calls += 1
             lb_dets = _dets(self.lmodel.predict(frame, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
                                                 verbose=False)[0])
         service_dets = None
@@ -198,6 +313,68 @@ class UltralyticsDetector:
             service_dets = _dets(self.smodel.predict(frame, conf=SERVICE_CONF, imgsz=IMGSZ, device=self.sdev,
                                                      verbose=False)[0])
         return tracks, confs, lb_dets, service_dets
+
+
+# Dawna nazwa (tryb coco).
+UltralyticsDetector = CocoDetector
+
+
+class PojazdyDetector:
+    """Tryb pojazdy: `pojazdy-legion` (0 policja, 1 straz, 2 pogotowie, 3 inne_sluzby, 4 zwykly) + ByteTrack.
+
+    `det(frame, n)` zwraca tracki wszystkich 5 klas i {track_id: (klasa, pewnosc)} jako glosy typu;
+    lightbar nie jest liczony tutaj, tylko w `lightbar_crops`, ktore Decider wola dla trackow
+    z typem sluzby (po glosowaniu).
+    """
+
+    mode = "pojazdy"
+    use_service = True
+
+    def __init__(self, vehicle_model: str, lightbar: str, device: str, openvino: bool):
+        self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "vehicle")
+        self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar")
+        self.device = self.vdev
+        self.name = "OpenVINO" if is_openvino_path(vehicle_model) or openvino else "PyTorch"
+        self.lightbar_calls = 0  # liczba wycinkow przepuszczonych przez detektor belki
+
+    def track(self, frame):
+        return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=VEHICLE_CONF,
+                                 imgsz=IMGSZ, device=self.vdev, verbose=False)[0]
+
+    def predict_lightbar(self, crop):
+        return _dets(self.lmodel.predict(crop, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
+                                         verbose=False)[0])
+
+    def __call__(self, frame, n: int) -> FrameDets:
+        res = self.track(frame)
+        tracks: dict[int, list[float]] = {}
+        confs: dict[int, float] = {}
+        classes: dict[int, tuple[int, float]] = {}
+        if res.boxes is not None and res.boxes.id is not None:
+            for b, tid, k, c in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.id.int().cpu().tolist(),
+                                    res.boxes.cls.cpu().tolist(), res.boxes.conf.cpu().tolist()):
+                tracks[tid] = b.tolist()
+                confs[tid] = c
+                classes[tid] = (int(k), float(c))
+        return tracks, confs, None, classes
+
+    def lightbar_crops(self, frame, n: int, boxes: dict[int, list[float]]):
+        """Detektor belki na wycinkach trackow sluzb; {track_id: [(box, klasa, pewnosc)]} albo None.
+
+        Co LIGHTBAR_EVERY klatek; ramka powiekszona o LIGHTBAR_CROP_EXPAND i przycieta do kadru,
+        wyniki przeliczone na piksele klatki. Wycinki po kolei (model OpenVINO ma batch 1).
+        """
+        if n % LIGHTBAR_EVERY != 0 or not boxes:
+            return None
+        h, w = frame.shape[:2]
+        out: dict[int, list] = {}
+        for tid, box in boxes.items():
+            cb = expand_box(box, w, h)
+            if cb[2] - cb[0] < 8 or cb[3] - cb[1] < 8:
+                continue
+            self.lightbar_calls += 1
+            out[tid] = crop_to_frame(self.predict_lightbar(frame[cb[1]:cb[3], cb[0]:cb[2]]), cb)
+        return out
 
 
 # ---------------------------------------------------------------- rysowanie
@@ -215,8 +392,9 @@ def draw(frame, all_tracks, active, fps, emergency, label: str | None = None):
         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
         text = f"#{tid} {v.get('label', 'SYGNALY')} {v['confidence']:.2f}"
         cv2.putText(frame, text, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        lx1, ly1, lx2, ly2 = _ibox(v["lightbar_box_2d"])
-        cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
+        if v.get("lightbar_box_2d") is not None:
+            lx1, ly1, lx2, ly2 = _ibox(v["lightbar_box_2d"])
+            cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
     h = frame.shape[0]
     scale = max(0.6, h / 1080 * 1.2)
     head = f"FPS {fps:5.1f}" + (f"  {label}" if label else "")
@@ -244,7 +422,9 @@ class FrameResult:
 def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: int, height: int,
             use_service: bool = False, max_frames: int = 0) -> Iterator[FrameResult]:
     """Petla klatka po klatce: odczyt -> detekcje -> Decider. Wspolna dla run() i process_video()."""
-    decider = Decider(fps, width, height, use_service=use_service)
+    decider = Decider(fps, width, height, use_service=use_service,
+                      strict=getattr(detect, "mode", None) == "pojazdy")
+    lb_crops = getattr(detect, "lightbar_crops", None)
     times: deque = deque(maxlen=30)
     n = 0
     while not (max_frames and n >= max_frames):
@@ -253,7 +433,8 @@ def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: 
         if not ok:
             break
         tracks, confs, lb_dets, service_dets = detect(frame, n)
-        rec, active = decider.step(frame, tracks, confs, lb_dets, service_dets)
+        lb_fn = (lambda boxes, f=frame, k=n: lb_crops(f, k, boxes)) if lb_crops else None
+        rec, active = decider.step(frame, tracks, confs, lb_dets, service_dets, lightbar_fn=lb_fn)
         dt = time.perf_counter() - t0
         times.append(dt)
         yield FrameResult(n, frame, tracks, rec, active, decider.strobe_energy, dt * 1000.0,
@@ -268,16 +449,8 @@ def run(args) -> dict:
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    lightbar = args.lightbar
-    if lightbar and not Path(lightbar).exists():
-        print(f"Brak modelu lightbara {lightbar}, tylko detektor migania.", file=sys.stderr)
-        lightbar = None
-    service = args.service_model
-    if service and not Path(service).exists():
-        print(f"Brak modelu sluzb {service}, alarm bez sprawdzania typu.", file=sys.stderr)
-        service = None
-    det = UltralyticsDetector(args.vehicle_model, lightbar, service, args.device, args.openvino)
-
+    det = build_detector(getattr(args, "tryb", None), args.device, args.openvino,
+                         vehicle=args.vehicle_model, lightbar=args.lightbar, service=args.service_model)
     writer = None
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -289,10 +462,12 @@ def run(args) -> dict:
 
     n = 0
     alarm_frames = 0
+    first_alarm = None
     t_start = time.perf_counter()
     for r in analyze(cap, det, src_fps, W, H, use_service=det.use_service, max_frames=args.max_frames):
         if r.record["emergency_active"]:
             alarm_frames += 1
+            first_alarm = r.index if first_alarm is None else first_alarm
         if jf:
             jf.write(json.dumps(r.record) + "\n")
         if writer:
@@ -308,8 +483,10 @@ def run(args) -> dict:
         writer.release()
     if jf:
         jf.close()
-    summary = {"frames": n, "alarm_frames": alarm_frames, "seconds": round(total, 2),
-               "fps": round(n / total, 2) if total > 0 else 0.0, "device": det.vdev}
+    summary = {"mode": det.mode, "frames": n, "alarm_frames": alarm_frames, "first_alarm": first_alarm,
+               "seconds": round(total, 2), "fps": round(n / total, 2) if total > 0 else 0.0,
+               "lightbar_calls_per_frame": round(det.lightbar_calls / n, 3) if n else 0.0,
+               "device": det.vdev}
     print(json.dumps(summary, ensure_ascii=False))
     return summary
 
@@ -377,9 +554,24 @@ def jsonl_path(output_json_path: str) -> Path:
     return out if out != p else p.with_name(p.stem + ".frames.jsonl")
 
 
-def _openvino_detector(device: str) -> UltralyticsDetector:
-    return UltralyticsDetector(find_model("vehicle"), find_model("lightbar"), find_model("service"),
-                               device, openvino=True)
+def build_detector(mode: str | None, device: str, openvino: bool = True, *, vehicle: str | None = None,
+                   lightbar: str | None = None, service: str | None = None):
+    """Detektor ultralytics dla trybu (get_mode). Sciezki None = find_model (zmienne srodowiskowe, models/).
+
+    pojazdy: VEHICLE_MODEL i LIGHTBAR_MODEL wymagane. coco: COCO_MODEL wymagany, lightbar
+    i SERVICE_MODEL opcjonalne (brak = tylko miganie / bez typu sluzby).
+    """
+    mode = get_mode(mode)
+    if mode == "pojazdy":
+        return PojazdyDetector(vehicle or find_model("vehicle"), lightbar or find_model("lightbar"),
+                               device, openvino)
+    lightbar = lightbar or find_model("lightbar", required=False)
+    service = service or find_model("service", required=False)
+    return CocoDetector(vehicle or find_model("coco"), lightbar, service, device, openvino)
+
+
+def _openvino_detector(device: str):
+    return build_detector(None, device, openvino=True)
 
 
 def make_detector(backend: str, video: str, device: str, fps: float, width: int, height: int):
@@ -501,15 +693,16 @@ def main(argv=None):
     p.add_argument("--out", help="wideo wynikowe z ramkami i FPS")
     p.add_argument("--json", help="plik JSONL, jeden wiersz na klatke")
     p.add_argument("--device", default="CPU", type=str.upper, choices=list(DEVICES))
-    p.add_argument("--lightbar", default=os.environ.get("LIGHTBAR_MODEL"),
-                   help="model detektora lightbara (.onnx/.pt/katalog OpenVINO); opcjonalny")
-    p.add_argument("--vehicle-model", default=os.environ.get("VEHICLE_MODEL")
-                   or find_model("vehicle", required=False) or "yolo11n.pt",
-                   help="detektor pojazdow COCO; domyslnie models/yolo11n_openvino_model "
-                        "(albo ../modele-lightbar/), yolo11n.pt gdy go nie ma")
-    p.add_argument("--service-model", default=os.environ.get("SERVICE_MODEL"),
-                   help="detektor pojazdow sluzb (klasy 0-3 sluzby, 4 zwykly); alarm wymaga typu "
-                        "sluzby albo swiecacego lightbara; bez opcji tylko miganie")
+    p.add_argument("--tryb", choices=list(MODES), default=None,
+                   help="pojazdy (domyslnie, albo zmienna POJAZDY_TRYB): sledzenie na pojazdy-legion, "
+                        "belka na wycinkach sluzb; coco: dawny silnik na COCO yolo11n")
+    p.add_argument("--lightbar", default=None,
+                   help="model detektora belki (.onnx/.pt/katalog OpenVINO); domyslnie LIGHTBAR_MODEL albo models/")
+    p.add_argument("--vehicle-model", default=None,
+                   help="detektor sledzacy: tryb pojazdy VEHICLE_MODEL (5 klas), tryb coco COCO_MODEL "
+                        "(yolo11n); domyslnie z models/ albo ../modele-lightbar/")
+    p.add_argument("--service-model", default=None,
+                   help="tryb coco: detektor typu sluzby na calej klatce (domyslnie SERVICE_MODEL albo models/)")
     p.add_argument("--openvino", action="store_true",
                    help="eksportuj modele .pt do OpenVINO i uruchom przez OpenVINO")
     p.add_argument("--max-frames", type=int, default=0, help="przerwij po N klatkach (0 = calosc)")

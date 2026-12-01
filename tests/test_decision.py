@@ -35,14 +35,12 @@ def test_decider_wlacza_alarm_po_on_frames():
             first_alarm = i
             v = rec["vehicles"][0]
             assert v["box_2d"] == [200, 100, 400, 300]
-            assert set(v) == {"confidence", "box_2d", "lightbar_box_2d"}
+            assert set(v) == {"confidence", "box_2d"}  # bez detektora belki pole pominiete
     assert first_flash is not None and first_alarm is not None
     assert first_alarm - first_flash == decision.ON_FRAMES - 1
     a = active[1]
     assert a["type"] is None and a["score"] >= decision.FLASH_ON and a["held"] is False
-    # Ramka migania lezy w gornej czesci pojazdu.
-    lx1, ly1, lx2, ly2 = a["lightbar_box_2d"]
-    assert 200 <= lx1 < lx2 <= 400 and 100 <= ly1 < ly2 <= 180
+    assert a["lightbar_box_2d"] is None
 
 
 def test_decider_ciemna_scena_bez_alarmu():
@@ -66,3 +64,66 @@ def test_decider_zwykle_auto_z_detektorem_sluzb():
             got = True
             assert active[1]["type"] == "POGOTOWIE"
     assert got
+
+
+# ---------------------------------------------------------------- tryb pojazdy (strict)
+
+
+def test_strict_klasa_4_nigdy_nie_alarmuje_nawet_z_belka():
+    """Zwykly samochod (klasa 4) migajacy i ze swiecaca belka z detektora: brak alarmu i brak wycinka."""
+    d = Decider(FPS, W, H, strict=True)
+    calls = []
+
+    def lb(boxes):
+        calls.append(boxes)
+        return {t: [([240, 105, 360, 135], 0, 0.95)] for t in boxes}
+
+    for i in range(60):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (4, 0.9)}, lightbar_fn=lb)
+        assert not rec["emergency_active"]
+    assert calls == []  # brak sluzb w kadrze: detektor belki nie wywolany
+    # Pelna lista detekcji belki z calej klatki (DL Streamer) tez nie trafia do klasy 4.
+    d = Decider(FPS, W, H, strict=True)
+    for i in range(60):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, [([240, 105, 360, 135], 0, 0.95)], {1: (4, 0.9)})
+        assert not rec["emergency_active"]
+    assert 1 not in d.lb_mem
+
+
+def test_strict_sluzba_belka_tylko_z_detekcji():
+    d = Decider(FPS, W, H, strict=True)
+    calls = []
+    lb_box = [240.0, 105.0, 360.0, 135.0]
+
+    def lb(boxes):
+        calls.append(set(boxes))
+        # Belka tylko w klatkach 0..29, potem detektor nic nie widzi.
+        return {t: ([(lb_box, 0, 0.9)] if d.n < 30 else []) for t in boxes}
+
+    first = None
+    recs = []
+    for i in range(60):
+        rec, _ = d.step(_frame(i), {1: BOX, 2: [450.0, 100.0, 630.0, 300.0]}, {1: 0.9, 2: 0.8}, None,
+                        {1: (2, 0.9), 2: (4, 0.8)}, lightbar_fn=lb)
+        recs.append(rec)
+        if rec["emergency_active"] and first is None:
+            first = i
+    assert first is not None
+    assert all(c == {1} for c in calls)  # wycinki tylko dla tracku sluzby
+    on = [r for r in recs if r["emergency_active"]]
+    assert on[0]["vehicles"][0]["lightbar_box_2d"] == [240, 105, 360, 135]
+    # Po 30. klatce + LIGHTBAR_TTL bez detekcji: pole pominiete, alarm (miganie) trwa.
+    late = recs[30 + decision.LIGHTBAR_TTL + 1:]
+    assert any(r["emergency_active"] for r in late)
+    assert all("lightbar_box_2d" not in v for r in late for v in r["vehicles"])
+
+
+def test_strict_ttal_jak_w_trybie_coco():
+    """Ten sam film, typ sluzby od pierwszej klatki: pierwszy alarm w tej samej klatce co bez bramki."""
+    def first_alarm(dec, **kw):
+        for i in range(60):
+            rec, _ = dec.step(_frame(i), {1: BOX}, {1: 0.9}, None, **kw)
+            if rec["emergency_active"]:
+                return i
+    assert first_alarm(Decider(FPS, W, H)) == first_alarm(Decider(FPS, W, H, strict=True),
+                                                          service_dets={1: (0, 0.9)})

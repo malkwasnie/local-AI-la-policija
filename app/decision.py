@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -58,6 +59,7 @@ class TrackState:
     active: bool = False
     last_box: list[int] | None = None
     last_lightbar: list[int] | None = None
+    last_lightbar_n: int = -(10**9)  # klatka, w ktorej detektor belki ostatnio dal ramke
     last_conf: float = 0.0
     last_score: float = 0.0
     last_seen: int = 0
@@ -105,15 +107,16 @@ def _ibox(b) -> list[int]:
 
 
 def build_record(frame: int, vehicles: list[dict]) -> dict:
-    """Rekord JSONL dla klatki. vehicles: dict z confidence, box_2d, lightbar_box_2d."""
-    vs = [
-        {
-            "confidence": round(float(v["confidence"]), 2),
-            "box_2d": _ibox(v["box_2d"]),
-            "lightbar_box_2d": _ibox(v["lightbar_box_2d"]),
-        }
-        for v in vehicles
-    ]
+    """Rekord JSONL dla klatki. vehicles: dict z confidence, box_2d i opcjonalnie lightbar_box_2d.
+
+    lightbar_box_2d trafia do rekordu tylko, gdy nie jest None (ramka z detektora belki).
+    """
+    vs = []
+    for v in vehicles:
+        out = {"confidence": round(float(v["confidence"]), 2), "box_2d": _ibox(v["box_2d"])}
+        if v.get("lightbar_box_2d") is not None:
+            out["lightbar_box_2d"] = _ibox(v["lightbar_box_2d"])
+        vs.append(out)
     return {"frame": int(frame), "emergency_active": bool(vs), "vehicles": vs}
 
 
@@ -238,13 +241,17 @@ class TypeVotes:
         return self.service_share(tid) >= SERVICE_SHARE
 
 
-def service_gate(votes: TypeVotes | None, tid: int, lightbar_on_recent: bool) -> bool:
-    """Czy migajacy track moze dac alarm: typ sluzby z glosowania albo swiecacy lightbar.
+def service_gate(votes: TypeVotes | None, tid: int, lightbar_on_recent: bool, strict: bool = False) -> bool:
+    """Czy migajacy track moze dac alarm.
 
+    strict=False (tryb coco): typ sluzby z glosowania albo swiecacy lightbar.
+    strict=True (tryb pojazdy): tylko typ sluzby; track z przewaga klasy 4 (zwykly) nigdy.
     Bez detektora sluzb (votes None) zawsze True, jak w wersji tylko z miganiem.
     """
     if votes is None:
         return True
+    if strict:
+        return votes.is_service(tid)
     return votes.is_service(tid) or lightbar_on_recent
 
 
@@ -276,9 +283,18 @@ class Decider:
 
     use_service: czy alarm wymaga typu sluzby (albo swiecacego lightbara). Wlacza sie tez
     samo przy pierwszym `service_dets` innym niz None.
+    strict: tryb pojazdy, alarm tylko dla tracku z typem sluzby (klasy 0-3), bez furtki
+    przez lightbar; detekcje belki z calej klatki przypisywane tylko do takich trackow.
+
+    service_dets: lista (box, klasa, pewnosc) dopasowywana do trackow po IoU (detektor sluzb
+    na calej klatce) albo slownik {track_id: (klasa, pewnosc)} (klasa z detektora sledzacego).
+    lightbar_fn: wywolywane po glosowaniu typu z {track_id: box} trackow sluzb (tylko gdy
+    jakis jest); zwraca {track_id: [(box, klasa, pewnosc)]} w pikselach klatki albo None
+    (detektor belki pominiety w tej klatce). Zastepuje lb_dets.
 
     Kazdy element `active` ({track_id: dict}) ma klucze: confidence, box_2d,
-    lightbar_box_2d, score (ocena migania 0..1), type (nazwa typu z SERVICE_NAMES,
+    lightbar_box_2d (ramka z detektora belki przesuwana z pojazdem przez LIGHTBAR_TTL
+    klatek od ostatniej detekcji, inaczej None), score (ocena migania 0..1), type (nazwa typu z SERVICE_NAMES,
     "LIGHTBAR" gdy brak glosow, None bez detektora sluzb), held (True, gdy pojazd
     zgubiony przez detektor i podtrzymany z ostatniej ramki) oraz label (tylko z detektorem
     sluzb, jak type).
@@ -287,7 +303,7 @@ class Decider:
     pojazdow w tej klatce (przed tlumieniem i histereza), 0 gdy brak kandydatow.
     """
 
-    def __init__(self, fps: float, width: int, height: int, use_service: bool = False):
+    def __init__(self, fps: float, width: int, height: int, use_service: bool = False, strict: bool = False):
         self.fps = fps if fps and fps > 0 else 30.0
         self.width, self.height = int(width), int(height)
         self.flash = FlashDetector(fps=self.fps)
@@ -295,29 +311,27 @@ class Decider:
         self.lb_mem: dict[int, tuple[list[float], int, float, int, list[float]]] = {}
         self.lb_on_last: dict[int, int] = {}  # ostatnia klatka z swiatla_wlaczone >= LIGHTBAR_GATE_CONF
         self.gate_frames = max(1, int(round(LIGHTBAR_GATE_S * self.fps)))
-        self.votes: TypeVotes | None = TypeVotes() if use_service else None
+        self.votes: TypeVotes | None = TypeVotes() if use_service or strict else None
+        self.strict = strict
         self.n = 0
         self.strobe_energy = 0.0  # najwyzsza ocena migania z app.flash w ostatniej klatce (0..1)
 
     def step(self, frame_bgr: np.ndarray, tracks: dict[int, list[float]], confs: dict[int, float],
-             lb_dets: list[Det] | None = None, service_dets: list[Det] | None = None):
+             lb_dets: list[Det] | None = None, service_dets: list[Det] | dict | None = None,
+             lightbar_fn: Callable[[dict[int, list[float]]], dict[int, list[Det]] | None] | None = None):
         n = self.n
         frame = frame_bgr
         flash, hyst, lb_mem, lb_on_last = self.flash, self.hyst, self.lb_mem, self.lb_on_last
 
-        # Lightbar: ramka pamietana wzgledem pojazdu.
-        if lb_dets is not None:
-            for tid, (box, cls, conf) in assign_lightbars(tracks, lb_dets).items():
-                lb_mem[tid] = (box, cls, conf, n, tracks[tid])
-                if cls == 0 and conf >= LIGHTBAR_GATE_CONF:
-                    lb_on_last[tid] = n
-
-        # Detektor sluzb: glos dla tracku dopasowanego po IoU.
+        # Typ pojazdu: glos dla tracku (po IoU albo wprost z klasy detektora sledzacego).
         if service_dets is not None:
             if self.votes is None:
                 self.votes = TypeVotes()
-            for tid, (cls, conf) in match_detections(tracks, service_dets).items():
-                self.votes.add(tid, cls, conf)
+            matched = (service_dets if isinstance(service_dets, dict)
+                       else match_detections(tracks, service_dets))
+            for tid, (cls, conf) in matched.items():
+                if tid in tracks:
+                    self.votes.add(tid, cls, conf)
         votes = self.votes
 
         # Zmiana numeru tracku przez ByteTrack: nowy track przejmuje historie zgubionego.
@@ -330,6 +344,26 @@ class Decider:
                 lb_on_last[new_tid] = lb_on_last.pop(old_tid)
             if votes is not None:
                 votes.inherit(old_tid, new_tid)
+
+        # Lightbar: ramka pamietana wzgledem pojazdu.
+        if lightbar_fn is not None:
+            svc = {t: b for t, b in tracks.items() if votes is not None and votes.is_service(t)}
+            per_track = lightbar_fn(svc) if svc else None
+            lb_assigned = {}
+            for tid, dets in (per_track or {}).items():
+                if tid in tracks and dets:
+                    lb_assigned.update(assign_lightbars({tid: tracks[tid]}, dets))
+        else:
+            lb_assigned = {}
+            if lb_dets is not None:
+                allowed = tracks
+                if self.strict and votes is not None:
+                    allowed = {t: b for t, b in tracks.items() if votes.is_service(t)}
+                lb_assigned = assign_lightbars(allowed, lb_dets)
+        for tid, (box, cls, conf) in lb_assigned.items():
+            lb_mem[tid] = (box, cls, conf, n, tracks[tid])
+            if cls == 0 and conf >= LIGHTBAR_GATE_CONF:
+                lb_on_last[tid] = n
 
         flash.set_frame(frame)
         cands: dict[int, tuple] = {}
@@ -344,7 +378,7 @@ class Decider:
             fr = flash.update(tid, frame[y1:y2, x1:x2], roi_box)
             score = fr.score
             strobe = max(strobe, fr.score)
-            lb_box = fr.lightbar_box
+            lb_box = None  # tylko ramka z detektora belki (swiatla_wlaczone), bez zgadywania
             mem = lb_mem.get(tid)
             if mem and n - mem[3] <= LIGHTBAR_TTL:
                 mbox, mcls, mconf, _, vbox_then = mem
@@ -372,12 +406,13 @@ class Decider:
         for tid, (box, lb_box, score, roi_box, _) in cands.items():
             lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
             flashing = (score >= FLASH_ON and tid not in suppressed
-                        and service_gate(votes, tid, lb_recent))
+                        and service_gate(votes, tid, lb_recent, self.strict))
             is_active = hyst.update(tid, n, flashing)
             st = hyst.states[tid]
             st.last_box = _ibox(box)
-            if lb_box is not None and flashing:
+            if lb_box is not None:
                 st.last_lightbar = _ibox(lb_box)
+                st.last_lightbar_n = n
             if flashing:
                 st.last_conf = combine_confidence(score, confs[tid])
                 st.last_score = score
@@ -385,13 +420,14 @@ class Decider:
                 active[tid] = {
                     "confidence": st.last_conf,
                     "box_2d": box,
-                    "lightbar_box_2d": st.last_lightbar or list(roi_box),
+                    "lightbar_box_2d": _ibox(lb_box) if lb_box is not None else None,
                     "score": score,
                     "held": False,
                 }
         for tid, st in hyst.held(n, set(tracks)):
             active[tid] = {"confidence": st.last_conf, "box_2d": st.last_box,
-                           "lightbar_box_2d": st.last_lightbar or st.last_box,
+                           "lightbar_box_2d": (st.last_lightbar
+                                               if n - st.last_lightbar_n <= LIGHTBAR_TTL else None),
                            "score": st.last_score, "held": True}
         for tid, v in active.items():
             v["type"] = None
