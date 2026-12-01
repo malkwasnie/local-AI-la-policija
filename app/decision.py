@@ -282,6 +282,9 @@ class Decider:
     "LIGHTBAR" gdy brak glosow, None bez detektora sluzb), held (True, gdy pojazd
     zgubiony przez detektor i podtrzymany z ostatniej ramki) oraz label (tylko z detektorem
     sluzb, jak type).
+
+    Po step() atrybut `strobe_energy` to najwyzsza ocena migania z `app.flash` wsrod
+    pojazdow w tej klatce (przed tlumieniem i histereza), 0 gdy brak kandydatow.
     """
 
     def __init__(self, fps: float, width: int, height: int, use_service: bool = False):
@@ -294,6 +297,7 @@ class Decider:
         self.gate_frames = max(1, int(round(LIGHTBAR_GATE_S * self.fps)))
         self.votes: TypeVotes | None = TypeVotes() if use_service else None
         self.n = 0
+        self.strobe_energy = 0.0  # najwyzsza ocena migania z app.flash w ostatniej klatce (0..1)
 
     def step(self, frame_bgr: np.ndarray, tracks: dict[int, list[float]], confs: dict[int, float],
              lb_dets: list[Det] | None = None, service_dets: list[Det] | None = None):
@@ -329,6 +333,7 @@ class Decider:
 
         flash.set_frame(frame)
         cands: dict[int, tuple] = {}
+        strobe = 0.0
         for tid, box in tracks.items():
             if min(box[2] - box[0], box[3] - box[1]) < MIN_BOX_FRAC * self.width:
                 continue  # za maly pojazd: kilka pikseli swiatla, szum kompresji
@@ -338,6 +343,7 @@ class Decider:
             x1, y1, x2, y2 = roi_box
             fr = flash.update(tid, frame[y1:y2, x1:x2], roi_box)
             score = fr.score
+            strobe = max(strobe, fr.score)
             lb_box = fr.lightbar_box
             mem = lb_mem.get(tid)
             if mem and n - mem[3] <= LIGHTBAR_TTL:
@@ -397,5 +403,6 @@ class Decider:
         flash.step(max_age_frames=hyst.off_frames * 2)
 
         rec = build_record(n, list(active.values()))
+        self.strobe_energy = float(strobe)
         self.n += 1
         return rec, active
