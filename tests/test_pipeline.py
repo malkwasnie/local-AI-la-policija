@@ -456,3 +456,38 @@ def test_current_lightbars_swieze_i_przesuniete():
     assert ([105, 55, 145, 65], 0, 0.8) in out
     assert ([300, 50, 340, 60], 1, 0.7) in out
     assert len(out) == 2
+
+
+def test_process_video_argumenty_modeli_i_progow(tmp_path, monkeypatch):
+    """Argumenty vehicle_model, lightbar_model ("brak"), progi i tryb trafiaja do detektora,
+    backend auto przechodzi wtedy na OpenVINO, a last_run opisuje przebieg."""
+    import app.pipeline as pl
+
+    loaded = []
+    monkeypatch.setattr(pl, "load_model",
+                        lambda path, dev, ov, kind=None: (loaded.append((path, kind)) or object(), "cpu"))
+    monkeypatch.setattr(pl, "find_model", lambda kind, required=True, root=None: f"/m/{kind}")
+    monkeypatch.setattr(pl, "LIGHTBAR_FALLBACK", "0")
+    seen = {}
+
+    def fake_analyze(cap, det, *a, **kw):
+        seen["det"] = det
+        return iter(())
+
+    monkeypatch.setattr(pl, "analyze", fake_analyze)
+    src = _synthetic_mp4(tmp_path / "wej.mp4")
+    pl.process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), "CPU",
+                     vehicle_model="/x/pojazdy", lightbar_model="brak", vehicle_conf=0.4,
+                     lightbar_conf=0.1, tryb="pojazdy")
+    det = seen["det"]
+    assert isinstance(det, pl.PojazdyDetector)
+    assert loaded == [("/x/pojazdy", "vehicle")]  # bez detektora belki
+    assert det.lmodel is None and det.vconf == 0.4 and det.lconf == 0.1
+    assert det.lightbar_crops(None, 0, {1: [0, 0, 10, 10]}) is None
+    run = pl.process_video.last_run
+    assert run["backend"] == "OpenVINO" and run["vehicle_model"] == "/x/pojazdy"
+    assert run["lightbar_model"] is None and run["vehicle_conf"] == 0.4 and run["tryb"] == "pojazdy"
+    loaded.clear()
+    pl.process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), "CPU", backend="openvino",
+                     tryb="coco")
+    assert isinstance(seen["det"], pl.CocoDetector) and loaded[0] == ("/m/coco", "coco")

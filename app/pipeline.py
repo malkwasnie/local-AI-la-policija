@@ -348,7 +348,11 @@ class CocoDetector:
     mode = "coco"
 
     def __init__(self, vehicle_model: str, lightbar: str | None, service_model: str | None,
-                 device: str, openvino: bool):
+                 device: str, openvino: bool, vehicle_conf: float | None = None,
+                 lightbar_conf: float | None = None):
+        self.vconf = VEHICLE_CONF if vehicle_conf is None else vehicle_conf
+        self.lconf = LIGHTBAR_CONF if lightbar_conf is None else lightbar_conf
+        self.vpath, self.lpath = vehicle_model, lightbar
         self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "coco")
         self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar") if lightbar else (None, None)
         self.smodel, self.sdev = (load_model(service_model, device, openvino, "service")
@@ -361,7 +365,7 @@ class CocoDetector:
     def __call__(self, frame, n: int) -> FrameDets:
         res = self.vmodel.track(
             frame, persist=True, tracker="bytetrack.yaml", classes=VEHICLE_CLASSES,
-            conf=VEHICLE_CONF, imgsz=IMGSZ, device=self.vdev, verbose=False,
+            conf=self.vconf, imgsz=IMGSZ, device=self.vdev, verbose=False,
         )[0]
         tracks: dict[int, list[float]] = {}
         confs: dict[int, float] = {}
@@ -375,7 +379,7 @@ class CocoDetector:
         lb_dets = None
         if self.lmodel is not None and n % LIGHTBAR_EVERY == 0 and tracks:
             self.lightbar_calls += 1
-            lb_dets = _dets(self.lmodel.predict(frame, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
+            lb_dets = _dets(self.lmodel.predict(frame, conf=self.lconf, imgsz=IMGSZ, device=self.ldev,
                                                 verbose=False)[0])
         service_dets = None
         if self.smodel is not None and n % SERVICE_EVERY == 0 and tracks:
@@ -400,11 +404,18 @@ class PojazdyDetector:
     use_service = True
     fmodel = None  # detektor zapasowy belki (LIGHTBAR_FALLBACK), domyslnie brak
     fallback_calls = 0
+    vconf = VEHICLE_CONF
+    lconf = LIGHTBAR_CONF
 
-    def __init__(self, vehicle_model: str, lightbar: str, device: str, openvino: bool,
-                 fallback: str | None = None):
+    def __init__(self, vehicle_model: str, lightbar: str | None, device: str, openvino: bool,
+                 fallback: str | None = None, vehicle_conf: float | None = None,
+                 lightbar_conf: float | None = None):
+        """lightbar None: bez detektora belki (alarm tylko z migania i typu)."""
+        self.vconf = VEHICLE_CONF if vehicle_conf is None else vehicle_conf
+        self.lconf = LIGHTBAR_CONF if lightbar_conf is None else lightbar_conf
+        self.vpath, self.lpath, self.fpath = vehicle_model, lightbar, fallback
         self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "vehicle")
-        self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar")
+        self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar") if lightbar else (None, None)
         self.fmodel, self.fdev = load_model(fallback, device, openvino, "fallback") if fallback else (None, None)
         self.device = self.vdev
         self.name = "OpenVINO" if is_openvino_path(vehicle_model) or openvino else "PyTorch"
@@ -412,13 +423,13 @@ class PojazdyDetector:
         self.fallback_calls = 0  # wywolania detektora zapasowego
 
     def track(self, frame):
-        return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=VEHICLE_CONF,
+        return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=self.vconf,
                                  imgsz=IMGSZ, device=self.vdev, verbose=False)[0]
 
     def predict_lightbar(self, crop):
         h, w = crop.shape[:2]
         img = crop if LIGHTBAR_UPSCALE else pad_to(crop, IMGSZ)
-        dets = _dets(self.lmodel.predict(img, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
+        dets = _dets(self.lmodel.predict(img, conf=self.lconf, imgsz=IMGSZ, device=self.ldev,
                                          verbose=False)[0])
         return dets if img is crop else clip_dets(dets, w, h)
 
@@ -453,7 +464,7 @@ class PojazdyDetector:
         Gdy lightbar-legion nie dal ramki swiatla_wlaczone, a detektor zapasowy jest wczytany,
         ten sam wycinek idzie do niego (klasa LB_FALLBACK).
         """
-        if n % LIGHTBAR_EVERY != 0 or not boxes:
+        if n % LIGHTBAR_EVERY != 0 or not boxes or getattr(self, "lmodel", True) is None:
             return None
         h, w = frame.shape[:2]
         out: dict[int, list] = {}
@@ -673,27 +684,35 @@ def jsonl_path(output_json_path: str) -> Path:
     return out if out != p else p.with_name(p.stem + ".frames.jsonl")
 
 
+NO_LIGHTBAR = "brak"  # lightbar_model="brak": bez detektora belki
+
+
 def build_detector(mode: str | None, device: str, openvino: bool = True, *, vehicle: str | None = None,
-                   lightbar: str | None = None, service: str | None = None):
+                   lightbar: str | None = None, service: str | None = None,
+                   vehicle_conf: float | None = None, lightbar_conf: float | None = None):
     """Detektor ultralytics dla trybu (get_mode). Sciezki None = find_model (zmienne srodowiskowe, models/).
 
     pojazdy: VEHICLE_MODEL i LIGHTBAR_MODEL wymagane. coco: COCO_MODEL wymagany, lightbar
     i SERVICE_MODEL opcjonalne (brak = tylko miganie / bez typu sluzby).
+    lightbar="brak": bez detektora belki. vehicle_conf, lightbar_conf None: VEHICLE_CONF, LIGHTBAR_CONF.
     """
     mode = get_mode(mode)
+    confs = {"vehicle_conf": vehicle_conf, "lightbar_conf": lightbar_conf}
+    no_lb = lightbar == NO_LIGHTBAR
     if mode == "pojazdy":
         fallback = None
-        if LIGHTBAR_FALLBACK not in {"", "0"}:
+        if LIGHTBAR_FALLBACK not in {"", "0"} and not no_lb:
             fallback = LIGHTBAR_FALLBACK if LIGHTBAR_FALLBACK != "1" else find_model("fallback")
-        return PojazdyDetector(vehicle or find_model("vehicle"), lightbar or find_model("lightbar"),
-                               device, openvino, fallback=fallback)
-    lightbar = lightbar or find_model("lightbar", required=False)
+        return PojazdyDetector(vehicle or find_model("vehicle"),
+                               None if no_lb else (lightbar or find_model("lightbar")),
+                               device, openvino, fallback=fallback, **confs)
+    lightbar = None if no_lb else (lightbar or find_model("lightbar", required=False))
     service = service or find_model("service", required=False)
-    return CocoDetector(vehicle or find_model("coco"), lightbar, service, device, openvino)
+    return CocoDetector(vehicle or find_model("coco"), lightbar, service, device, openvino, **confs)
 
 
-def _openvino_detector(device: str):
-    return build_detector(None, device, openvino=True)
+def _openvino_detector(device: str, **kw):
+    return build_detector(kw.pop("tryb", None), device, openvino=True, **kw)
 
 
 def auto_backend(mode: str | None = None) -> str:
@@ -710,12 +729,17 @@ def auto_backend(mode: str | None = None) -> str:
     return "auto"
 
 
-def make_detector(backend: str, video: str, device: str, fps: float, width: int, height: int):
-    """Zwraca (detektor, nazwa backendu). backend: auto, openvino, dlstreamer."""
+def make_detector(backend: str, video: str, device: str, fps: float, width: int, height: int, **opts):
+    """Zwraca (detektor, nazwa backendu). backend: auto, openvino, dlstreamer.
+
+    opts: tryb, vehicle, lightbar, vehicle_conf, lightbar_conf (None = domyslne). Wlasne modele
+    lub progi przy backend="auto" wybieraja OpenVINO (DL Streamer bierze modele z find_model).
+    """
     from app import dlstreamer
 
+    custom = any(v is not None for k, v in opts.items() if k != "tryb")
     if backend == "auto":
-        backend = auto_backend()
+        backend = "openvino" if custom else auto_backend(opts.get("tryb"))
     if backend not in {"auto", "openvino", "dlstreamer"}:
         raise ValueError(f"Nieznany backend {backend!r}: auto, openvino albo dlstreamer.")
     if backend in {"auto", "dlstreamer"}:
@@ -725,13 +749,14 @@ def make_detector(backend: str, video: str, device: str, fps: float, width: int,
                                f"{dlstreamer.IMAGE} w Dockerze.")
         if mode is not None:
             try:
-                det = dlstreamer.run_detector(video, device, fps, width, height, mode=mode)
+                det = dlstreamer.run_detector(video, device, fps, width, height, mode=mode,
+                                              tryb=opts.get("tryb"))
                 return det, f"DL Streamer ({mode})"
             except Exception as e:  # noqa: BLE001
                 if backend == "dlstreamer":
                     raise
                 print(f"DL Streamer nie zadzialal ({e}), przechodze na OpenVINO.", file=sys.stderr)
-    return _openvino_detector(device), "OpenVINO"
+    return _openvino_detector(device, **opts), "OpenVINO"
 
 
 def process_video(
@@ -745,6 +770,11 @@ def process_video(
     *,
     detector: Callable[[object, int], FrameDets] | None = None,
     max_frames: int | None = None,
+    vehicle_model: str | None = None,
+    lightbar_model: str | None = None,
+    vehicle_conf: float | None = None,
+    lightbar_conf: float | None = None,
+    tryb: str | None = None,
 ) -> tuple[list[dict], float]:
     """Analiza MP4 dla interfejsu (`app.py`) i `run_cli.py`.
 
@@ -757,6 +787,12 @@ def process_video(
     idx, total) co 4. klatke; idx liczony od 1, frame_data = rekord + strobe_energy.
     detector: wlasne zrodlo detekcji `det(frame, n) -> FrameDets` (testy); pomija wybor backendu.
     max_frames: limit klatek (None = zmienna MAX_FRAMES albo calosc).
+    vehicle_model, lightbar_model: sciezki modeli (lightbar_model="brak" = bez detektora belki);
+    vehicle_conf, lightbar_conf: progi; tryb: pojazdy albo coco. None = zmienne srodowiskowe
+    i domyslne. Podanie modelu lub progu przy backend="auto" wybiera OpenVINO.
+
+    Po zakonczeniu `process_video.last_run` (dict): backend, device, tryb, modele i progi
+    faktycznie uzyte, liczba klatek i avg_fps (do wyswietlenia w UI; nie trafia do JSON jury).
 
     Zwraca (metadata, avg_fps): metadata = lista rekordow z dodanym strobe_energy,
     avg_fps = klatki / czas calego przetwarzania.
@@ -783,8 +819,12 @@ def process_video(
     try:
         if detector is not None:
             label = getattr(detector, "name", "detektor")
+            backend_label = label
         else:
-            detector, label = make_detector(backend, str(input_mp4_path), device, fps, W, H)
+            detector, label = make_detector(backend, str(input_mp4_path), device, fps, W, H,
+                                            tryb=tryb, vehicle=vehicle_model, lightbar=lightbar_model,
+                                            vehicle_conf=vehicle_conf, lightbar_conf=lightbar_conf)
+        backend_label = label
         label = f"{label} {device}"
         if progress_callback:
             progress_callback(0.0)
@@ -821,7 +861,29 @@ def process_video(
         progress_callback(1.0)
     elapsed = time.perf_counter() - t_start
     avg_fps = len(metadata) / elapsed if elapsed > 0 else 0.0
+    process_video.last_run = run_info(detector, backend_label, device, len(metadata), avg_fps)
     return metadata, avg_fps
+
+
+def run_info(detector, backend: str, device: str, frames: int, avg_fps: float) -> dict:
+    """Opis przebiegu dla UI: backend, modele, progi i przelaczniki wariantu belki."""
+    from app import decision, flash
+
+    return {
+        "backend": backend, "device": device, "tryb": getattr(detector, "mode", None),
+        "vehicle_model": getattr(detector, "vpath", None),
+        "lightbar_model": getattr(detector, "lpath", None),
+        "fallback_model": getattr(detector, "fpath", None),
+        "vehicle_conf": getattr(detector, "vconf", VEHICLE_CONF),
+        "lightbar_conf": getattr(detector, "lconf", LIGHTBAR_CONF),
+        "lightbar_crop": LIGHTBAR_CROP, "lightbar_every": LIGHTBAR_EVERY,
+        "lightbar_alarm": decision.LIGHTBAR_ALARM, "lightbar_flash_box": decision.LIGHTBAR_FLASH_BOX,
+        "flash_halves": flash.FLASH_HALVES,
+        "frames": frames, "avg_fps": round(avg_fps, 2),
+    }
+
+
+process_video.last_run = {}
 
 
 def main(argv=None):
