@@ -131,3 +131,30 @@ def test_lightbar_na_tle_sceny_nadal_miga():
         res = det.update(1, f[y1:y2, x1:x2], roi)
         det.step()
     assert res.flashing
+
+
+def test_belka_naprzemienna_lewa_prawa_tylko_z_polowami(monkeypatch):
+    """Niebieskie lampy migaja naprzemiennie lewa/prawa: suma w obszarze stala, miganie
+    widac dopiero w sygnalach polowek (FLASH_HALVES=1)."""
+    import numpy as np
+
+    import app.flash as fl
+
+    def score(flag):
+        monkeypatch.setattr(fl, "FLASH_HALVES", flag)
+        det = fl.FlashDetector(fps=30.0)
+        best = 0.0
+        for i in range(40):
+            roi = np.full((32, 64, 3), 40, np.uint8)
+            if (i // 4) % 2 == 0:
+                roi[4:12, 4:28] = (255, 0, 0)
+            else:
+                roi[4:12, 36:60] = (255, 0, 0)
+            frame = np.full((90, 160, 3), 40, np.uint8)
+            det.set_frame(frame)
+            best = max(best, det.update(1, roi, (0, 0, 64, 32)).score)
+            det.step()
+        return best
+
+    assert score(False) == 0.0
+    assert score(True) >= fl.SCORE_THRESHOLD

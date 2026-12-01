@@ -58,6 +58,11 @@ AMBIENT_RATIO = _env_f("FLASH_AMBIENT_RATIO", 4.0)  # zrodlo swiatla: amplituda 
 LIGHTBAR_STD_FRACTION = _env_f("FLASH_LIGHTBAR_STD_FRACTION", 0.5)
 
 COLORS = ("red", "blue", "white")
+# Sygnaly czerwonego i niebieskiego takze osobno dla lewej i prawej polowy obszaru:
+# belki LED migaja naprzemiennie lewa/prawa (suma w calym obszarze prawie stala), a mala
+# belka w duzym obszarze ma za mala amplitude. 1 = wlaczone, 0 = tylko caly obszar.
+FLASH_HALVES = bool(int(_env_f("FLASH_HALVES", 0)))
+HALF_COLORS = ("red", "blue")
 
 
 def color_masks(roi_bgr: np.ndarray) -> dict[str, np.ndarray]:
@@ -171,7 +176,8 @@ class FlashDetector:
         tr = self.tracks.get(tid)
         if tr is None:
             tr = _Track(
-                signals={c: deque(maxlen=self.maxlen) for c in COLORS},
+                signals={k: deque(maxlen=self.maxlen)
+                         for k in COLORS + tuple(c + h for c in HALF_COLORS for h in "LR")},
                 ambient={c: deque(maxlen=self.maxlen) for c in COLORS},
                 maps=deque(maxlen=self.maxlen),
             )
@@ -186,6 +192,9 @@ class FlashDetector:
         masks = color_masks(small)
         for c in COLORS:
             tr.signals[c].append(float(masks[c].mean()))
+        for c in HALF_COLORS:
+            tr.signals[c + "L"].append(float(masks[c][:, :ROI_W // 2].mean()))
+            tr.signals[c + "R"].append(float(masks[c][:, ROI_W // 2:].mean()))
         # Maski do lokalizacji jako bity: 1 = czerwony, 2 = niebieski, 4 = bialy.
         tr.maps.append(
             masks["red"].astype(np.uint8) | (masks["blue"].astype(np.uint8) << 1)
@@ -204,6 +213,12 @@ class FlashDetector:
         for c in COLORS:
             if per_color[c] > 0 and self._is_ambient(tr, c):
                 per_color[c] = 0.0
+        if FLASH_HALVES:
+            for c in HALF_COLORS:
+                for k in (c + "L", c + "R"):
+                    sc = color_flash_score(np.asarray(tr.signals[k]), self.fps)
+                    if sc > per_color[c] and not self._is_ambient(tr, c, k):
+                        per_color[c] = sc
         per_color["white"] *= WHITE_WEIGHT
         tr.per_color = per_color
         score = max(per_color.values())
@@ -242,9 +257,9 @@ class FlashDetector:
         return box, (int(x1 + (px + 0.5) * sx), int(y1 + (py + 0.5) * sy))
 
     @staticmethod
-    def _is_ambient(tr: _Track, c: str) -> bool:
+    def _is_ambient(tr: _Track, c: str, key: str | None = None) -> bool:
         """Sygnal koloru zmienia sie razem z reszta sceny i nie jest od niej wyraznie silniejszy."""
-        sig, amb = np.asarray(tr.signals[c]), np.asarray(tr.ambient[c])
+        sig, amb = np.asarray(tr.signals[key or c]), np.asarray(tr.ambient[c])
         k = min(len(sig), len(amb))
         if k < MIN_FRAMES:
             return False
