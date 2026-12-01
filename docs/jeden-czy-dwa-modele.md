@@ -78,7 +78,7 @@ Obserwacje (oba przebiegi):
 
 Laptop zespołu: Intel Core Ultra 7 165U, 30 GB RAM, OpenVINO 2026.5, urządzenia `CPU`, `GPU`, `NPU`.
 Pomiar 1.12.2026 około 23:30, filmy z `/srv/filmy/filmy_flat` (bez adnotacji), do 300 klatek na film.
-Czas obejmuje tylko inferencję i pre/postprocessing; bez śledzenia, detektora migania i zapisu wideo.
+FPS liczony od końca rozgrzewki: dekodowanie klatki, pre/postprocessing i inferencja (jak w sekcji „Warianty”); bez śledzenia, detektora migania i zapisu wideo. Czas samego przetwarzania klatki to kolumna `ms/kl.` w CSV.
 Surowe dane: `docs/jeden-czy-dwa-intel.csv`, `docs/jeden-czy-dwa-intel-para.csv`.
 
 FPS (zakres z filmów `15s`, `6s`, `1`):
