@@ -1,6 +1,9 @@
 import streamlit as st
 import tempfile
 import os
+import imageio_ffmpeg
+ffmpeg_dir = os.path.dirname(imageio_ffmpeg.get_ffmpeg_exe())
+os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
 import json
 import base64
 import io
@@ -9,7 +12,7 @@ import psutil
 import cv2
 import numpy as np
 import pandas as pd
-from pipeline import process_video
+from intel_pipeline import process_video
 
 st.set_page_config(
     page_title="Intel Edge AI | Emergency Vehicle Command Center",
@@ -186,13 +189,14 @@ if video_path:
         out_video = "output_annotated.mp4"
         out_json = "output_metadata.json"
 
+        live_status_placeholder.info("⏳ Silnik Intel OpenVINO / DL Streamer (YOLO26n) przetwarza wideo...")
+
         metadata, avg_fps = process_video(
             input_mp4_path=video_path,
             output_mp4_path=out_video,
             output_json_path=out_json,
             device=device_code,
-            progress_callback=lambda p: progress_bar.progress(p, text=f"Przetwarzanie strumienia: {int(p*100)}%"),
-            frame_callback=on_frame_update
+            progress_callback=lambda p: progress_bar.progress(float(p), text=f"Przetwarzanie strumienia: {int(p*100)}%")
         )
         progress_bar.empty()
 

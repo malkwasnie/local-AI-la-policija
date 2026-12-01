@@ -12,6 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import openvino as ov
+import imageio_ffmpeg
 
 ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
@@ -173,7 +174,7 @@ def process_video(
         stack.callback(detector.close)
         if progress_callback:
             progress_callback(0.)
-        cmd = ["ffmpeg","-v","error","-f","rawvideo","-pix_fmt","bgr24","-s",f"{w}x{h}",
+        cmd = [imageio_ffmpeg.get_ffmpeg_exe(),"-v","error","-f","rawvideo","-pix_fmt","bgr24","-s",f"{w}x{h}",
                "-r",str(fps),"-i","pipe:0","-i",str(source),"-map","0:v","-map","1:a:0?",
                "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","veryfast",
                "-pix_fmt","yuv420p","-c:a","aac","-movflags","+faststart",str(tmp/"output.mp4")]
