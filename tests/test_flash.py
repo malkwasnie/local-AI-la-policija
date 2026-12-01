@@ -95,3 +95,39 @@ def test_niezalezne_migania_nie_sa_tlumione():
         det.update(2, _frame(RED if (i // 4) % 3 == 0 else None), roi)
         det.step()
     assert det.reflections([1, 2]) == set()
+
+
+def test_zmiana_ekspozycji_calej_sceny_nie_miga():
+    """Cala klatka na przemian niebieskawa i ciemna: to otoczenie, nie lightbar."""
+    det = FlashDetector(fps=FPS)
+    full_h, full_w = 120, 240
+    roi = (60, 30, 180, 90)
+    res = None
+    for i in range(40):
+        on = (i // 6) % 2 == 0
+        f = np.full((full_h, full_w, 3), 30, np.uint8)
+        if on:
+            f[:] = BLUE
+        det.set_frame(f)
+        x1, y1, x2, y2 = roi
+        res = det.update(1, f[y1:y2, x1:x2], roi)
+        det.step()
+    assert not res.flashing
+
+
+def test_lightbar_na_tle_sceny_nadal_miga():
+    det = FlashDetector(fps=FPS)
+    full_h, full_w = 120, 240
+    roi = (60, 30, 180, 90)
+    res = None
+    for i in range(40):
+        on = (i // 6) % 2 == 0
+        f = np.full((full_h, full_w, 3), 30, np.uint8)
+        if on:
+            f[40:55, 100:140] = BLUE  # lightbar w obszarze pojazdu
+            f[100:102, 0:10] = BLUE  # slaba poswiata poza pojazdem
+        det.set_frame(f)
+        x1, y1, x2, y2 = roi
+        res = det.update(1, f[y1:y2, x1:x2], roi)
+        det.step()
+    assert res.flashing
