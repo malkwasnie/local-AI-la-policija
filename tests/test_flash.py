@@ -1,0 +1,76 @@
+"""Detektor migania na sztucznych sekwencjach klatek (bez modeli)."""
+
+import numpy as np
+
+from app.flash import FlashDetector
+
+FPS = 30.0
+H, W = 60, 120
+
+
+def _frame(color_bgr=None, box=(40, 10, 80, 25)):
+    """Ciemna klatka z prostokatem swiatla w danym kolorze (albo bez)."""
+    f = np.full((H, W, 3), 30, np.uint8)
+    if color_bgr is not None:
+        x1, y1, x2, y2 = box
+        f[y1:y2, x1:x2] = color_bgr
+    return f
+
+
+RED = (0, 0, 255)
+BLUE = (255, 0, 0)
+ORANGE = (0, 140, 255)  # BGR, hue ok. 16
+
+
+def _run(frames):
+    det = FlashDetector(fps=FPS)
+    roi = (0, 0, W, H)
+    res = None
+    for f in frames:
+        res = det.update(1, f, roi)
+        det.step()
+    return res
+
+
+def test_miganie_czerwono_niebieskie():
+    # 2,5 Hz: 6 klatek czerwony, 6 niebieski, na przemian z przerwami.
+    seq = []
+    for i in range(40):
+        phase = (i // 6) % 4
+        seq.append(_frame(RED if phase == 0 else BLUE if phase == 2 else None))
+    res = _run(seq)
+    assert res.flashing
+    assert res.score > 0.6
+    x1, y1, x2, y2 = res.lightbar_box
+    assert 35 <= x1 <= 45 and 75 <= x2 <= 85 and 5 <= y1 <= 15 and 20 <= y2 <= 30
+
+
+def test_stale_czerwone_nie_miga():
+    res = _run([_frame(RED) for _ in range(40)])
+    assert not res.flashing
+    assert res.score == 0.0
+
+
+def test_pomaranczowy_kierunkowskaz_nie_miga():
+    seq = [_frame(ORANGE if (i // 10) % 2 == 0 else None) for i in range(40)]
+    res = _run(seq)
+    assert not res.flashing
+
+
+def test_czarne_nie_miga():
+    res = _run([np.zeros((H, W, 3), np.uint8) for _ in range(40)])
+    assert not res.flashing
+
+
+def test_stale_swiatlo_z_szumem_nie_miga():
+    rng = np.random.default_rng(0)
+    seq = []
+    for _ in range(40):
+        f = _frame(RED).astype(np.int16) + rng.integers(-10, 10, (H, W, 3))
+        seq.append(np.clip(f, 0, 255).astype(np.uint8))
+    assert not _run(seq).flashing
+
+
+def test_za_krotka_historia_nie_alarmuje():
+    seq = [_frame(RED if i % 2 == 0 else None) for i in range(3)]
+    assert not _run(seq).flashing

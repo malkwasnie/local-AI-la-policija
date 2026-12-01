@@ -1,3 +1,9 @@
 dane/
 __pycache__/
 .venv/
+*.mp4
+*.jsonl
+wyniki/
+*.pt
+*.onnx
+*_openvino_model/
