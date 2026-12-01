@@ -43,6 +43,7 @@ LIGHTBAR_BOOST = _env_f("LIGHTBAR_BOOST", 0.15)
 LIGHTBAR_OFF_PENALTY = _env_f("LIGHTBAR_OFF_PENALTY", 0.2)
 LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
+MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
 FLASH_ON = _env_f("FLASH_ON", 0.5)  # prog score migania dla jednej klatki
 
 
@@ -335,8 +336,11 @@ def run(args) -> dict:
             if old_tid in lb_mem:
                 lb_mem[new_tid] = lb_mem.pop(old_tid)
 
+        flash.set_frame(frame)
         cands: dict[int, tuple] = {}
         for tid, box in tracks.items():
+            if min(box[2] - box[0], box[3] - box[1]) < MIN_BOX_FRAC * W:
+                continue  # za maly pojazd: kilka pikseli swiatla, szum kompresji
             roi_box = candidate_roi(box, frame.shape)
             if roi_box is None:
                 continue

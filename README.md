@@ -4,3 +4,172 @@ We created a local AI that detects emergenecy vehicle in real-time - hackathon B
 ## Dane
 
 Zdjęcia i filmy leżą na wspólnym dysku zespołu: [docs/dysk-sieciowy.md](docs/dysk-sieciowy.md).
+
+## Pipeline wideo (`app/pipeline.py`)
+
+Wykrywa na nagraniu pojazdy uprzywilejowane z włączonymi, migającymi sygnałami świetlnymi.
+Na wyjściu: wideo z ramkami, numerem śledzenia i FPS całego pipeline'u oraz JSONL
+z jednym wierszem na klatkę. Inferencja lokalnie (PyTorch na CPU albo OpenVINO).
+
+![Radiowóz od tyłu: ramka pojazdu (czerwona) i ramka migającej belki (żółta)](docs/pipeline-policja.jpg)
+
+![Karetka z naprzeciwka, samochód z przodu z odbiciem niebieskiego światła na dachu nie jest oznaczony](docs/pipeline-karetka.jpg)
+
+![Radiowóz z przodu, numer śledzenia #19](docs/pipeline-policja-przod.jpg)
+
+### Uruchomienie
+
+```bash
+uv sync
+uv run pytest
+uv run python -m app.pipeline WIDEO.mp4 --out wynik.mp4 --json wynik.jsonl \
+    --vehicle-model ../modele-lightbar/yolo11n.pt \
+    --lightbar ../modele-lightbar/lightbar-legion-n640-20261201_openvino_model \
+    --openvino --device CPU
+```
+
+| Opcja | Znaczenie |
+|---|---|
+| `WIDEO.mp4` | plik wejściowy |
+| `--out` | wideo wynikowe (mp4v) z ramkami i FPS |
+| `--json` | JSONL, jeden wiersz na klatkę |
+| `--device CPU\|GPU\|NPU` | urządzenie; z OpenVINO mapowane na `cpu`/`xpu`/`npu` (ultralytics 8.4), bez OpenVINO: `cpu`, `mps` (Mac), `0` (CUDA) |
+| `--vehicle-model` | detektor pojazdów: `.pt`, `.onnx` albo katalog `*_openvino_model`; domyślnie `yolo11n.pt` (pobierany przez ultralytics, gdy go nie ma) |
+| `--lightbar` | opcjonalny detektor belki świetlnej: `.pt`, `.onnx` albo katalog OpenVINO; brak pliku = tylko detektor migania |
+| `--openvino` | eksportuje modele `.pt` do OpenVINO (raz, katalog obok pliku) i uruchamia przez OpenVINO |
+| `--max-frames N` | przerwij po N klatkach |
+
+Wagi nie są w repo (`.gitignore`: `*.pt`, `*.onnx`, `*_openvino_model/`). Lokalnie leżą
+w `../modele-lightbar/`, źródło: `/Volumes/filmy/modele/` (dysk zespołu). Detektor belki:
+YOLO11n, klasy `0 = swiatla_wlaczone`, `1 = swiatla_wylaczone`, wersja
+`lightbar-legion-n640-20261201` (mAP50 0,606).
+
+Ten sam kod działa na Macu i na laptopie z Intelem: katalog `*_openvino_model` albo
+`--openvino` przełącza na OpenVINO, `--device GPU` daje wtedy iGPU Intela, `--device NPU` NPU.
+
+### Format JSONL
+
+```json
+{"frame": 120, "emergency_active": true, "vehicles": [{"confidence": 0.81, "box_2d": [1523, 444, 1840, 712], "lightbar_box_2d": [1600, 445, 1700, 470]}]}
+{"frame": 121, "emergency_active": false, "vehicles": []}
+```
+
+Piksele jako liczby całkowite w rozdzielczości wideo. `vehicles` jest puste, gdy
+`emergency_active` jest `false`. `confidence = 0,6 * ocena migania + 0,4 * pewność YOLO`.
+
+### Architektura
+
+```
+klatka -> YOLO11n COCO (car, motorcycle, bus, truck) + ByteTrack (track_id)
+       -> [co 2 klatki] detektor belki YOLO11n, ramka belki przypisana do pojazdu,
+          gdy jej środek leży w górnych 60% ramki pojazdu
+       -> app/flash.py: historia kolorów górnej części każdego pojazdu, ocena migania 0..1
+       -> tłumienie: odbicia, zasłonięcia, poświata sceny, podwójne ramki
+       -> histereza per track -> wideo + JSONL
+```
+
+### Algorytm migania (`app/flash.py`)
+
+1. Obszar kandydata: górne 40% ramki pojazdu, przeskalowane do 64x32 px.
+2. W HSV trzy maski: czerwony (H ≤ 7 lub H ≥ 168, S ≥ 110, V ≥ 160), niebieski
+   (H 95–135, te same progi S i V), biały (S ≤ 40, V ≥ 235). Pomarańczowy kierunkowskaz
+   (H ok. 8–25) nie wpada do żadnej maski.
+3. Dla każdego koloru udział pikseli w obszarze to sygnał w czasie; okno 1,2 s (36 klatek przy 30 FPS).
+4. Kolor „miga”, gdy: amplituda p90−p10 ≥ 0,01 udziału obszaru, amplituda względna
+   (p90−p10)/p90 ≥ 0,6 (światło gaśnie), co najmniej 2 przejścia jasno/ciemno przez progi
+   z histerezą (35% i 65% zakresu), nowy stan musi trwać ≥ 2 klatki, najwyżej 16 przejść/s.
+   Stałe światło stopu ma małą amplitudę względną; pojedyncze klatki z prześwietlonym
+   środkiem lampy nie dają przejść dzięki percentylom i odbiciu stanu.
+5. Ocena = 0,5 + 0,5 · (amplituda) · (liczba przejść), biały z wagą 0,5,
+   +0,15 gdy migają jednocześnie czerwony i niebieski. „Miga” przy ocenie ≥ 0,5.
+6. `lightbar_box_2d`: ramka z detektora belki (klasa `swiatla_wlaczone`), a gdy jej brak,
+   ramka pikseli o największym odchyleniu standardowym maski migającego koloru w oknie
+   (próg 50% maksimum).
+
+Tłumienie fałszywych alarmów, wszystkie liczone z tych samych sygnałów:
+
+| Mechanizm | Przypadek | Reguła |
+|---|---|---|
+| Zasłonięcie | auto z przodu, którego ramka obejmuje migającą karetkę | punkt największej zmienności leży w ramce innego pojazdu o polu < 0,7 pola tego auta → tłumione |
+| Odbicie w fazie | dwa tracki migają tym samym kolorem w tej samej fazie | korelacja sygnałów ≥ 0,7 → zostaje track o większej amplitudzie |
+| Poświata sceny | zmiana ekspozycji kamery, niebieska poświata na całej scenie | sygnał koreluje (≥ 0,7) z udziałem koloru w reszcie klatki (160x90, bez obszaru pojazdu) i amplituda < 4x amplitudy tła → kolor wyzerowany |
+| Krawędź kadru | pojazd ucięty przez krawędź, kształt obszaru zmienia się | ocena ograniczona do 0,49 |
+| Mały pojazd | odległe auta, kilka pikseli świateł, szum kompresji | krótszy bok ramki < 3,5% szerokości klatki → pomijany |
+| Podwójna ramka | YOLO daje dwie ramki na jednym pojeździe | IoU > 0,6 → zostaje pewniejsza |
+| Zmiana numeru | ByteTrack nadaje nowy numer temu samemu pojazdowi | nowy track z IoU > 0,3 z niedawno zgubionym przejmuje historię i stan histerezy |
+
+Detektor belki modyfikuje ocenę: `swiatla_wlaczone` z pewnością ≥ 0,5 dodaje 0,15
+(tylko gdy miganie już ma ocenę > 0), `swiatla_wylaczone` ≥ 0,5 odejmuje 0,2.
+Na testowanych filmach nie zmienił liczby klatek z alarmem; daje ciaśniejszą `lightbar_box_2d`.
+
+### Histereza
+
+Track włącza alarm po 3 kolejnych klatkach z miganiem, gasi po 1 s bez migania.
+Gdy YOLO zgubi aktywny pojazd, jego ostatnia ramka zostaje w wyniku do 1 s.
+`emergency_active` = co najmniej jeden aktywny pojazd. Minimalny czas do alarmu
+(TTAL) wynika z okna: 2 przejścia z odbiciem 2 klatek i 3 klatki histerezy, czyli
+ok. 0,3–0,8 s od pierwszego błysku przy 30 FPS.
+
+### Parametry
+
+Stałe na górze `app/flash.py` i `app/pipeline.py`, każdą można nadpisać zmienną środowiskową.
+
+| Zmienna | Domyślnie | Znaczenie |
+|---|---|---|
+| `FLASH_WINDOW_S` | 1,2 | okno historii [s] |
+| `FLASH_TOP_FRACTION` | 0,4 | górna część ramki pojazdu jako obszar kandydata |
+| `FLASH_SAT_MIN`, `FLASH_VAL_MIN` | 110, 160 | progi S i V dla czerwieni i niebieskiego |
+| `FLASH_MIN_AMPLITUDE` | 0,01 | minimalna amplituda udziału pikseli |
+| `FLASH_MIN_REL_AMPLITUDE` | 0,6 | minimalna amplituda względna |
+| `FLASH_MIN_TRANSITIONS` | 2 | minimalna liczba przejść w oknie |
+| `FLASH_MAX_TRANSITIONS_PER_S` | 16 | górna granica przejść na sekundę |
+| `FLASH_DEBOUNCE_FRAMES` | 2 | ile klatek musi trwać nowy stan |
+| `FLASH_WHITE_WEIGHT` | 0,5 | waga samego białego |
+| `FLASH_REFLECTION_CORR` | 0,7 | korelacja dla odbić między trackami |
+| `FLASH_AMBIENT_CORR`, `FLASH_AMBIENT_RATIO` | 0,7, 4 | poświata sceny |
+| `ON_FRAMES`, `OFF_S` | 3, 1,0 | histereza: włączenie [klatki], wyłączenie [s] |
+| `MIN_BOX_FRAC` | 0,035 | minimalny krótszy bok pojazdu / szerokość klatki |
+| `VEHICLE_CONF`, `IMGSZ` | 0,25, 640 | próg i rozmiar wejścia YOLO |
+| `LIGHTBAR_EVERY`, `LIGHTBAR_CONF`, `LIGHTBAR_TTL` | 2, 0,25, 6 | detektor belki: co ile klatek, próg, ile klatek pamiętać ramkę |
+| `DEBUG_FLASH` | brak | `1` wypisuje oceny kolorów per track na stderr |
+
+### Wyniki na MacBooku Air M1 (CPU, 8 GB)
+
+FPS całego pipeline'u (odczyt, YOLO + ByteTrack, detektor belki, miganie, zapis wideo
+i JSONL), `15s.mp4` 1280x720, 269 klatek:
+
+| Wariant | FPS |
+|---|---|
+| OpenVINO (CPU), pojazdy + belka, bez zapisu wideo | 12,6 |
+| OpenVINO (CPU), tylko pojazdy, bez zapisu wideo | 16,1 |
+| PyTorch `.pt` (CPU), pojazdy + belka, bez zapisu wideo | 12,5 |
+| OpenVINO (CPU), pojazdy + belka, z zapisem wideo | 9,1–11,6 (zależnie od filmu) |
+
+Filmy z `/Volumes/filmy/filmy_flat/` (ocena na oko, bez oznaczeń klatek):
+
+| Film | Klatki | Klatki z alarmem | Pierwszy alarm | Co widać |
+|---|---|---|---|---|
+| `15s.mp4` | 269 | 242 | klatka 24 (0,8 s) | karetka z niebieskimi światłami jedzie z naprzeciwka; alarm na karetce przez cały przejazd, przerwa 3 klatek; czarne auto z przodu z odbiciem niebieskiego na dachu nie jest oznaczone; w 22 klatkach dwie ramki na karetce |
+| `14s.mp4` | 193 | 157 | klatka 36 (1,2 s) | radiowóz z przodu; niebieskie lampy w grillu migają od początku, ale są poniżej górnych 40% ramki, alarm włącza się dopiero od belki na dachu |
+| `6s.mp4` | 279 | 227 | klatka 28 | radiowóz od tyłu; alarm poprawny, przerwa ok. 0,8 s, gdy belka była słabo widoczna; fałszywe alarmy na małych autach obok radiowozu (światła stop) w ok. 69 klatkach z więcej niż jednym pojazdem |
+| `4s.mp4` | 183 | 104 | klatka 70 | tunel, wyjazd w niebieską poświatę; alarm na aucie z niebieskimi światłami przed kamerą; fałszywe alarmy na sąsiednich autach w 42 klatkach |
+| `1.mp4` | 490 | 0 | — | radiowóz stoi na poboczu, światła wyłączone; brak alarmu (poprawnie) |
+
+Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem, a `6s.mp4`
+562 ramki alarmowe zamiast 336.
+
+### Stan
+
+| Element | Stan |
+|---|---|
+| Pipeline MP4 → wideo z ramkami i FPS + JSONL | działa na Macu M1 (CPU, PyTorch i OpenVINO) |
+| Śledzenie ByteTrack, numer na wideo | działa |
+| Detektor migania, `lightbar_box_2d` | działa, progi dobrane na 5 filmach na oko |
+| Detektor belki (ONNX, PT, OpenVINO) | wpięty, wpływ na alarm na testowanych filmach zerowy |
+| Testy `uv run pytest` | 18 testów bez modeli (sztuczne klatki numpy) |
+| OpenVINO na laptopie z Intelem (CPU, iGPU `xpu`, NPU) | niezweryfikowane |
+| Pomiar TTAL, F1, odsetka fałszywych alarmów na oznaczonych nagraniach | niezrobione, brak oznaczeń klatek |
+| Detektor typu pojazdu (karetka, policja, straż) | niezrobione; na razie COCO, więc alarm może dostać każdy pojazd z migającymi światłami |
+
+Znane ograniczenia: lampy w grillu lub zderzaku (poniżej górnych 40% ramki) nie są
+brane pod uwagę; światła stop małych aut obok radiowozu dają pojedyncze fałszywe alarmy.

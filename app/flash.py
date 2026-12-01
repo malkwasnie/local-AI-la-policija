@@ -1,11 +1,12 @@
 """Detektor migania swiatel sygnalowych w czasie.
 
 Dla kazdego sledzonego pojazdu trzymamy historie z ostatnich ~1,2 s. Obszar kandydata
-(gorna czesc ramki pojazdu albo ramka lightbara) jest skalowany do stalego rozmiaru,
+(gorne 40% ramki pojazdu) jest skalowany do stalego rozmiaru 64x32,
 a w HSV liczony jest udzial jasnych, nasyconych pikseli czerwonych i niebieskich oraz
 bardzo jasnych bialych. Kazdy kolor to osobny sygnal w czasie. Sygnal "miga", gdy:
 - ma wyrazna amplitude (bezwzglednie i wzgledem wlasnego maksimum: swiatlo gasnie),
-- przechodzi przez progi z histereza (35% i 65% zakresu) co najmniej MIN_TRANSITIONS razy,
+- przechodzi przez progi z histereza (35% i 65% zakresu p10..p90) co najmniej MIN_TRANSITIONS
+  razy, a kazdy nowy stan trwa co najmniej DEBOUNCE_FRAMES klatek,
 - liczba przejsc na sekunde nie przekracza MAX_TRANSITIONS_PER_S (szum, drgania ramki).
 Stale swiatlo (stop, reflektory) ma mala amplitude wzgledna. Pomaranczowy kierunkowskaz
 nie trafia do zadnej maski koloru (hue pomaranczu jest pomiedzy czerwienia a niebieskim).
@@ -41,14 +42,19 @@ BLUE_HUE = (95, 135)
 WHITE_SAT_MAX, WHITE_VAL_MIN = 40, 235
 
 # Kryteria migania.
-MIN_AMPLITUDE = _env_f("FLASH_MIN_AMPLITUDE", 0.02)  # udzial pikseli w obszarze
-MIN_REL_AMPLITUDE = _env_f("FLASH_MIN_REL_AMPLITUDE", 0.6)  # (max-min)/max
+MIN_AMPLITUDE = _env_f("FLASH_MIN_AMPLITUDE", 0.01)  # udzial pikseli w obszarze
+MIN_REL_AMPLITUDE = _env_f("FLASH_MIN_REL_AMPLITUDE", 0.6)  # (p90-p10)/p90
 MIN_TRANSITIONS = int(_env_f("FLASH_MIN_TRANSITIONS", 2))
 MAX_TRANSITIONS_PER_S = _env_f("FLASH_MAX_TRANSITIONS_PER_S", 16.0)
+DEBOUNCE_FRAMES = int(_env_f("FLASH_DEBOUNCE_FRAMES", 2))
 MIN_FRAMES = int(_env_f("FLASH_MIN_FRAMES", 6))
 WHITE_WEIGHT = _env_f("FLASH_WHITE_WEIGHT", 0.5)  # sam bialy blysk liczy sie slabiej
 SCORE_THRESHOLD = _env_f("FLASH_SCORE_THRESHOLD", 0.5)
 REFLECTION_CORR = _env_f("FLASH_REFLECTION_CORR", 0.7)
+# Swiatlo otoczenia: zmiana ekspozycji kamery, poswiata na calej scenie.
+AMBIENT_W, AMBIENT_H = 160, 90
+AMBIENT_CORR = _env_f("FLASH_AMBIENT_CORR", 0.7)
+AMBIENT_RATIO = _env_f("FLASH_AMBIENT_RATIO", 4.0)  # zrodlo swiatla: amplituda >= 4x tla
 LIGHTBAR_STD_FRACTION = _env_f("FLASH_LIGHTBAR_STD_FRACTION", 0.5)
 
 COLORS = ("red", "blue", "white")
@@ -66,14 +72,20 @@ def color_masks(roi_bgr: np.ndarray) -> dict[str, np.ndarray]:
 
 
 def count_transitions(signal: np.ndarray) -> tuple[int, float, float]:
-    """Liczba przejsc jasno/ciemno z histereza; zwraca (przejscia, amplituda, amp. wzgledna)."""
-    lo, hi = float(signal.min()), float(signal.max())
+    """Liczba przejsc jasno/ciemno z histereza; zwraca (przejscia, amplituda, amp. wzgledna).
+
+    Amplituda z percentyli 10/90 (odporna na pojedyncze klatki). Nowy stan liczy sie
+    dopiero, gdy trwa DEBOUNCE_FRAMES kolejnych probek: pojedyncze zaniki maski przy
+    przeswietlonym stalym swietle (kompresja wideo) nie daja przejsc.
+    """
+    lo, hi = float(np.percentile(signal, 10)), float(np.percentile(signal, 90))
     amp = hi - lo
     rel = amp / hi if hi > 0 else 0.0
     if amp <= 0:
         return 0, 0.0, 0.0
     t_low, t_high = lo + 0.35 * amp, lo + 0.65 * amp
     state = None
+    pending, run = None, 0
     transitions = 0
     for x in signal:
         if x >= t_high:
@@ -82,9 +94,14 @@ def count_transitions(signal: np.ndarray) -> tuple[int, float, float]:
             new = False
         else:
             continue
-        if state is not None and new != state:
-            transitions += 1
-        state = new
+        if new == pending:
+            run += 1
+        else:
+            pending, run = new, 1
+        if run >= DEBOUNCE_FRAMES and new != state:
+            if state is not None:
+                transitions += 1
+            state = new
     return transitions, amp, rel
 
 
@@ -115,6 +132,7 @@ class FlashResult:
 @dataclass
 class _Track:
     signals: dict[str, deque] = field(default_factory=dict)
+    ambient: dict[str, deque] = field(default_factory=dict)
     maps: deque = field(default_factory=deque)
     per_color: dict[str, float] = field(default_factory=dict)
 
@@ -140,12 +158,21 @@ class FlashDetector:
         self.tracks: dict[int, _Track] = {}
         self.last_seen: dict[int, int] = {}
         self.frame_idx = 0
+        self._amb: dict[str, np.ndarray] | None = None
+        self._amb_scale = (1.0, 1.0)
+
+    def set_frame(self, frame_bgr: np.ndarray) -> None:
+        """Maski kolorow calej klatki (zmniejszonej) do oceny swiatla otoczenia."""
+        small = cv2.resize(frame_bgr, (AMBIENT_W, AMBIENT_H), interpolation=cv2.INTER_AREA)
+        self._amb = {c: m.astype(np.float32) for c, m in color_masks(small).items()}
+        self._amb_scale = (AMBIENT_W / frame_bgr.shape[1], AMBIENT_H / frame_bgr.shape[0])
 
     def _track(self, tid: int) -> _Track:
         tr = self.tracks.get(tid)
         if tr is None:
             tr = _Track(
                 signals={c: deque(maxlen=self.maxlen) for c in COLORS},
+                ambient={c: deque(maxlen=self.maxlen) for c in COLORS},
                 maps=deque(maxlen=self.maxlen),
             )
             self.tracks[tid] = tr
@@ -164,7 +191,19 @@ class FlashDetector:
             masks["red"].astype(np.uint8) | (masks["blue"].astype(np.uint8) << 1)
             | (masks["white"].astype(np.uint8) << 2)
         )
+        if self._amb is not None:
+            sx, sy = self._amb_scale
+            x1, y1, x2, y2 = roi_box
+            ax1, ay1 = int(x1 * sx), int(y1 * sy)
+            ax2, ay2 = max(ax1 + 1, int(np.ceil(x2 * sx))), max(ay1 + 1, int(np.ceil(y2 * sy)))
+            n_out = AMBIENT_W * AMBIENT_H - (ax2 - ax1) * (ay2 - ay1)
+            for c in COLORS:
+                m = self._amb[c]
+                tr.ambient[c].append(float((m.sum() - m[ay1:ay2, ax1:ax2].sum()) / max(1, n_out)))
         per_color = {c: color_flash_score(np.asarray(tr.signals[c]), self.fps) for c in COLORS}
+        for c in COLORS:
+            if per_color[c] > 0 and self._is_ambient(tr, c):
+                per_color[c] = 0.0
         per_color["white"] *= WHITE_WEIGHT
         tr.per_color = per_color
         score = max(per_color.values())
@@ -202,6 +241,19 @@ class FlashDetector:
         ]
         return box, (int(x1 + (px + 0.5) * sx), int(y1 + (py + 0.5) * sy))
 
+    @staticmethod
+    def _is_ambient(tr: _Track, c: str) -> bool:
+        """Sygnal koloru zmienia sie razem z reszta sceny i nie jest od niej wyraznie silniejszy."""
+        sig, amb = np.asarray(tr.signals[c]), np.asarray(tr.ambient[c])
+        k = min(len(sig), len(amb))
+        if k < MIN_FRAMES:
+            return False
+        sig, amb = sig[-k:], amb[-k:]
+        if sig.std() == 0 or amb.std() == 0:
+            return False
+        r = float(np.corrcoef(sig, amb)[0, 1])
+        return r >= AMBIENT_CORR and np.ptp(sig) < AMBIENT_RATIO * np.ptp(amb)
+
     def signal(self, tid: int, color: str) -> np.ndarray:
         tr = self.tracks.get(tid)
         return np.asarray(tr.signals[color]) if tr else np.zeros(0)
@@ -225,17 +277,21 @@ class FlashDetector:
         """
         out: set[int] = set()
         for i, a in enumerate(tids):
-            ca = self.dominant_color(a)
             for b in tids[i + 1:]:
-                sa, sb = self.signal(a, ca), self.signal(b, ca)
-                k = min(len(sa), len(sb))
-                if k < MIN_FRAMES:
-                    continue
-                sa, sb = sa[-k:], sb[-k:]
-                if sa.std() == 0 or sb.std() == 0:
-                    continue
-                if float(np.corrcoef(sa, sb)[0, 1]) >= min_corr:
-                    out.add(a if np.ptp(sa) < np.ptp(sb) else b)
+                best = None
+                for c in {self.dominant_color(a), self.dominant_color(b)}:
+                    sa, sb = self.signal(a, c), self.signal(b, c)
+                    k = min(len(sa), len(sb))
+                    if k < MIN_FRAMES:
+                        continue
+                    sa, sb = sa[-k:], sb[-k:]
+                    if sa.std() == 0 or sb.std() == 0:
+                        continue
+                    r = float(np.corrcoef(sa, sb)[0, 1])
+                    if r >= min_corr and (best is None or r > best[0]):
+                        best = (r, np.ptp(sa), np.ptp(sb))
+                if best is not None:
+                    out.add(a if best[1] < best[2] else b)
         return out
 
     def inherit(self, old_tid: int, new_tid: int) -> None:
