@@ -71,6 +71,7 @@ with st.sidebar:
     )
     device_code = device.split(" ")[0]
     sound_enabled = st.toggle("🔊 Sygnał dźwiękowy alarmu", value=True)
+    hsv_sens = st.slider("🎛️ Czułość detektora błysków HSV:", 0.0, 1.0, 0.5, 0.05)
 
     st.divider()
     st.subheader("📊 Telemetria Hardware (Live)")
@@ -121,7 +122,8 @@ if video_path:
             output_mp4_path=out_video,
             output_json_path=out_json,
             device=device_code,
-            progress_callback=lambda p: progress_bar.progress(float(p), text=f"Przetwarzanie strumienia: {int(p*100)}%")
+            progress_callback=lambda p: progress_bar.progress(float(p), text=f"Przetwarzanie strumienia: {int(p*100)}%"),
+            hsv_sensitivity=hsv_sens
         )
 
         progress_bar.empty()
