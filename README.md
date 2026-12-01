@@ -62,12 +62,37 @@ Piksele jako liczby całkowite w rozdzielczości wideo. `vehicles` jest puste, g
 
 ```
 klatka -> YOLO11n COCO (car, motorcycle, bus, truck) + ByteTrack (track_id)
-       -> [co 2 klatki] detektor belki YOLO11n, ramka belki przypisana do pojazdu,
-          gdy jej środek leży w górnych 60% ramki pojazdu
-       -> app/flash.py: historia kolorów górnej części każdego pojazdu, ocena migania 0..1
-       -> tłumienie: odbicia, zasłonięcia, poświata sceny, podwójne ramki
-       -> histereza per track -> wideo + JSONL
+       -> [co 2 klatki] detektor belki, [co klatkę, opcjonalnie] detektor służb
+       -> app/decision.py: Decider.step(...)
+            przypisanie belki do pojazdu (środek w górnych 60% ramki), głosy typu po IoU,
+            app/flash.py: historia kolorów górnej części pojazdu, ocena migania 0..1,
+            tłumienie (odbicia, zasłonięcia, poświata, krawędź, podwójne ramki),
+            warunek typu służby, histereza per track
+       -> rekord JSONL + aktywne pojazdy -> rysowanie i zapis (app/pipeline.py)
 ```
+
+Podział modułów:
+
+| Plik | Zawartość |
+|---|---|
+| `app/pipeline.py` | CLI, wczytanie modeli (ultralytics, OpenVINO), śledzenie, uruchamianie detektorów co N klatek, rysowanie, zapis wideo i JSONL |
+| `app/decision.py` | cała logika decyzji, bez ultralytics (tylko cv2, numpy, stdlib, `app.flash`); ten sam kod może wołać wariant DL Streamer |
+| `app/flash.py` | detektor migania w czasie |
+
+Interfejs `app/decision.py`:
+
+```python
+d = Decider(fps, width, height, use_service=False)
+rec, active = d.step(frame_bgr, tracks, confs, lb_dets, service_dets)
+# tracks: {track_id: [x1, y1, x2, y2]}, confs: {track_id: pewnosc}
+# lb_dets, service_dets: [(box, klasa, pewnosc)] albo None = detektor nie dzialal w tej klatce
+# rec: wiersz JSONL; active: {track_id: {confidence, box_2d, lightbar_box_2d,
+#                                        score, type, held}}
+```
+
+`None` w `lb_dets` znaczy, że ramka belki z poprzedniego uruchomienia obowiązuje dalej przez
+`LIGHTBAR_TTL` klatek; `None` w `service_dets` znaczy brak nowych głosów. `use_service`
+włącza warunek typu służby (włącza się też sam przy pierwszym `service_dets` innym niż `None`).
 
 ### Algorytm migania (`app/flash.py`)
 
@@ -184,7 +209,7 @@ Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem,
 | Śledzenie ByteTrack, numer na wideo | działa |
 | Detektor migania, `lightbar_box_2d` | działa, progi dobrane na 5 filmach na oko |
 | Detektor belki (ONNX, PT, OpenVINO) | wpięty, wpływ na alarm na testowanych filmach zerowy |
-| Testy `uv run pytest` | 21 testów bez modeli (sztuczne klatki numpy, podstawione detekcje) |
+| Testy `uv run pytest` | 24 testy bez modeli (sztuczne klatki numpy, podstawione detekcje) |
 | OpenVINO na laptopie z Intelem (CPU, iGPU `xpu`, NPU) | niezweryfikowane |
 | Pomiar TTAL, F1, odsetka fałszywych alarmów na oznaczonych nagraniach | niezrobione, brak oznaczeń klatek |
 | Detektor typu pojazdu (`--service-model`) | wpięty, testy jednostkowe przechodzą; nieuruchomiony na filmach, bo dysk `/Volumes/filmy` z modelem i filmami odłączył się przed pomiarem; tabela wyników wyżej jest bez tej opcji |
