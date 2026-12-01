@@ -45,41 +45,61 @@ Filmy: to samo z `smb://miniony-dane.local/filmy`.
 
 ## Kopia lokalna do testów (wszystkie systemy z `ssh`)
 
+Polecenia programu dostają katalogi z `/srv/widoki`. To dowiązania do `/srv/dane`, więc
+kopiuj z `-L`, żeby `rsync` skopiował zdjęcia, a nie same linki.
+
 ```bash
-rsync -av miniony@miniony-dane.local:/srv/dane/ dane/
-uv run python -m app.pojazdy ucz dane/_trening/            # uczenie tylko na części treningowej
-uv run python -m app.pojazdy testuj dane/_test/            # pomiar tylko na części testowej
-uv run python -m app.pojazdy testuj-swiatla dane/_swiatla/
+rsync -avL miniony@miniony-dane.local:/srv/widoki/ widoki/
+uv run python -m app.pojazdy ucz widoki/klasy/trenowanie/               # uczenie tylko na 70%
+uv run python -m app.pojazdy testuj widoki/klasy/testowanie/            # pomiar tylko na 30%
+uv run python -m app.pojazdy testuj-swiatla widoki/swiatla/testowanie/
 ```
 
-Nie uruchamiaj `testuj dane/`: program wziąłby wtedy `polskie/`, `wlaczone/` i `_test/`
+Nie uruchamiaj `testuj` na całym `/srv/dane`: program wziąłby `wlaczone/` i `wylaczone/`
 za osobne klasy i pomieszał zdjęcia treningowe z testowymi.
 
-Bez `rsync` (np. Windows): `scp -r miniony@10.224.205.40:/srv/dane .`
+Bez `rsync` (np. Windows): `scp -r miniony@10.224.205.40:/srv/widoki .`
 
 ## Układ folderów na dysku
 
 ```
-dane/
+/srv/dane/
   policja/  straz_pozarna/  pogotowie/  inne_sluzby/  zwykly/   # klasa pojazdu
     trenowanie(70)/      # ok. 70% zdjęć danej klasy: do uczenia
     testowanie(30)/      # ok. 30%: tylko do pomiaru, nigdy do uczenia
-  wlaczone/  wylaczone/  # kopie zdjęć pojazdów służb wg sygnałów świetlnych
-  polskie/pa_project-2-yolov8/   # dataset YOLO od Szymona (Roboflow, CC BY 4.0)
-  zrodla.csv             # plik, źródło (link), licencja
-  _trening/  _test/  _swiatla/   # widoki (linki) do poleceń programu, nie wrzucaj tam plików
-filmy/
-  filmy_flat/            # nagrania mp4
+  wlaczone/  wylaczone/  # te same zdjęcia pojazdów służb wg sygnałów świetlnych (twarde dowiązania)
+  classes.txt            # klasy ramek YOLO
+  katalog.csv            # wiersz na zdjęcie: plik, klasa, światła, podział, zbiór, grupa, oryginał, licencja
+/srv/widoki/             # dowiązania do poleceń programu, nie wrzucaj tam plików
+  klasy/{trenowanie,testowanie}/<klasa>
+  swiatla/{trenowanie,testowanie}/{wlaczone,wylaczone}
+/srv/dane-zewnetrzne/    # oryginalne pobrania i skrypt ujednolic.py
+/srv/filmy/filmy_flat/   # nagrania mp4
 ```
 
-- Zdjęcia wrzucaj do `<klasa>/trenowanie(70)/` albo `<klasa>/testowanie(30)/`, nie bezpośrednio do `<klasa>/`.
+Obok każdego zdjęcia leży plik `.txt` z ramkami YOLO. Klasy w `classes.txt`:
+
+| Nr | Klasa |
+|---|---|
+| 0 | policja |
+| 1 | straz_pozarna |
+| 2 | pogotowie |
+| 3 | inne_sluzby |
+| 4 | zwykly |
+| 5 | swiatla_wlaczone (ramka lightbara) |
+| 6 | swiatla_wylaczone (ramka lightbara) |
+
+- Plików `pa_*` i `rf_*` nie zmieniaj ręcznie: odtwarza je `/srv/dane-zewnetrzne/ujednolic.py`.
+  Poprawki zgłaszaj w wizualizatorze albo w Linear MIN-12.
+- Nowe zdjęcia wrzucaj do `<klasa>/trenowanie(70)/` albo `<klasa>/testowanie(30)/`, nie bezpośrednio do `<klasa>/`.
 - Zdjęcia z jednego filmu albo jednej sesji zdjęciowej trzymaj w tej samej części. Inaczej test jest zawyżony.
-- Każde zdjęcie pojazdu służb trafia też jako kopia do `wlaczone/` albo `wylaczone/`.
-- Nazwy plików: `policja_001.jpg`, `straz_001.jpg`, `pogotowie_001.jpg`, `inne_001.jpg`, `zwykly_001.jpg`.
-- Źródło każdego zdjęcia zapisz w `dane/zrodla.csv`.
-- `_trening/<klasa>` prowadzi do `<klasa>/trenowanie(70)`, `_test/<klasa>` do `<klasa>/testowanie(30)`,
-  `_swiatla/` do `wlaczone/` i `wylaczone/`. Linki są względne, więc działają też po `rsync -a`.
-- Folder `dane/` jest w `.gitignore`: zdjęć nie commitujemy.
+- Nowy zbiór trafia na dysk dopiero po przeglądzie próbek z ramkami (Jędrzej).
+- Zdjęć nie commitujemy: `dane/` i `widoki/` są w `.gitignore`.
+
+## Wizualizator
+
+Przeglądarka zdjęć z ramkami i poprawkami: http://miniony-dane.local:8769
+(klawisz B: rysowanie ramki lightbara).
 
 ## Gdy nie działa
 
