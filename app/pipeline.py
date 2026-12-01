@@ -45,6 +45,17 @@ LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
 FLASH_ON = _env_f("FLASH_ON", 0.5)  # prog score migania dla jednej klatki
+# Detektor pojazdow sluzb (opcjonalny, --service-model): klasy 0-3 sluzby, 4 zwykly.
+SERVICE_NAMES = {0: "POLICJA", 1: "STRAZ", 2: "POGOTOWIE", 3: "SLUZBY", 4: "ZWYKLY"}
+SERVICE_CLASSES = {0, 1, 2, 3}
+SERVICE_EVERY = int(_env_f("SERVICE_EVERY", 1))
+SERVICE_CONF = _env_f("SERVICE_CONF", 0.25)
+SERVICE_MATCH_IOU = _env_f("SERVICE_MATCH_IOU", 0.3)
+SERVICE_VOTES = int(_env_f("SERVICE_VOTES", 30))  # ile ostatnich trafien detektora pamietac
+SERVICE_SHARE = _env_f("SERVICE_SHARE", 0.5)  # udzial pewnosci klas sluzb wsrod glosow
+# Furtka bez typu sluzby: lightbar swiatla_wlaczone z wysoka pewnoscia w ostatnich LIGHTBAR_GATE_S s.
+LIGHTBAR_GATE_CONF = _env_f("LIGHTBAR_GATE_CONF", 0.5)
+LIGHTBAR_GATE_S = _env_f("LIGHTBAR_GATE_S", 1.5)
 
 
 # ---------------------------------------------------------------- modele i urzadzenie
@@ -228,6 +239,68 @@ def dedupe_active(active: dict[int, dict], max_iou: float = 0.6) -> dict[int, di
     return keep
 
 
+def match_detections(tracks: dict[int, list[float]], dets: list[tuple[list[float], int, float]],
+                     min_iou: float = SERVICE_MATCH_IOU) -> dict[int, tuple[int, float]]:
+    """Zachlanne dopasowanie detekcji (box, klasa, pewnosc) do trackow po IoU."""
+    pairs = sorted(((iou(tb, d[0]), tid, j) for tid, tb in tracks.items() for j, d in enumerate(dets)),
+                   reverse=True)
+    out: dict[int, tuple[int, float]] = {}
+    used: set[int] = set()
+    for v, tid, j in pairs:
+        if v < min_iou:
+            break
+        if tid in out or j in used:
+            continue
+        out[tid] = (dets[j][1], dets[j][2])
+        used.add(j)
+    return out
+
+
+class TypeVotes:
+    """Typ pojazdu z glosowania w czasie: ostatnie SERVICE_VOTES trafien detektora sluzb."""
+
+    def __init__(self, maxlen: int = SERVICE_VOTES):
+        self.maxlen = maxlen
+        self.votes: dict[int, deque] = {}
+
+    def add(self, tid: int, cls: int, conf: float) -> None:
+        self.votes.setdefault(tid, deque(maxlen=self.maxlen)).append((cls, conf))
+
+    def inherit(self, old: int, new: int) -> None:
+        if old in self.votes:
+            self.votes[new] = self.votes.pop(old)
+
+    def label(self, tid: int) -> int | None:
+        """Klasa o najwiekszej sumie pewnosci albo None, gdy brak glosow."""
+        v = self.votes.get(tid)
+        if not v:
+            return None
+        sums: dict[int, float] = {}
+        for c, p in v:
+            sums[c] = sums.get(c, 0.0) + p
+        return max(sums, key=sums.get)
+
+    def service_share(self, tid: int) -> float:
+        v = self.votes.get(tid)
+        if not v:
+            return 0.0
+        tot = sum(p for _, p in v)
+        return sum(p for c, p in v if c in SERVICE_CLASSES) / tot if tot > 0 else 0.0
+
+    def is_service(self, tid: int) -> bool:
+        return self.service_share(tid) >= SERVICE_SHARE
+
+
+def service_gate(votes: TypeVotes | None, tid: int, lightbar_on_recent: bool) -> bool:
+    """Czy migajacy track moze dac alarm: typ sluzby z glosowania albo swiecacy lightbar.
+
+    Bez detektora sluzb (votes None) zawsze True, jak w wersji tylko z miganiem.
+    """
+    if votes is None:
+        return True
+    return votes.is_service(tid) or lightbar_on_recent
+
+
 def match_lost_tracks(tracks: dict[int, list[float]], hyst: "Hysteresis", frame: int) -> dict[int, int]:
     """Nowe numery trackow, ktore pokrywaja sie (IoU > 0,3) z niedawno zgubionym trackiem."""
     out: dict[int, int] = {}
@@ -256,7 +329,7 @@ def draw(frame, all_tracks, active, fps, emergency):
     for tid, v in active.items():
         x1, y1, x2, y2 = _ibox(v["box_2d"])
         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
-        label = f"#{tid} SYGNALY {v['confidence']:.2f}"
+        label = f"#{tid} {v.get('label', 'SYGNALY')} {v['confidence']:.2f}"
         cv2.putText(frame, label, (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         lx1, ly1, lx2, ly2 = _ibox(v["lightbar_box_2d"])
         cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
@@ -286,6 +359,15 @@ def run(args) -> dict:
         else:
             print(f"Brak modelu lightbara {args.lightbar}, tylko detektor migania.", file=sys.stderr)
 
+    smodel, sdev = (None, None)
+    votes: TypeVotes | None = None
+    if args.service_model:
+        if Path(args.service_model).exists():
+            smodel, sdev = load_model(args.service_model, args.device, args.openvino)
+            votes = TypeVotes()
+        else:
+            print(f"Brak modelu sluzb {args.service_model}, alarm bez sprawdzania typu.", file=sys.stderr)
+
     writer = None
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -298,6 +380,8 @@ def run(args) -> dict:
     flash = FlashDetector(fps=src_fps)
     hyst = Hysteresis(off_frames=max(1, int(round(OFF_S * src_fps))))
     lb_mem: dict[int, tuple[list[float], int, float, int, list[float]]] = {}
+    lb_on_last: dict[int, int] = {}  # ostatnia klatka z lightbarem swiatla_wlaczone >= LIGHTBAR_GATE_CONF
+    gate_frames = max(1, int(round(LIGHTBAR_GATE_S * src_fps)))
     times: deque = deque(maxlen=30)
     n = 0
     alarm_frames = 0
@@ -328,6 +412,16 @@ def run(args) -> dict:
                     zip(lr.boxes.xyxy.cpu().numpy(), lr.boxes.cls.cpu().tolist(), lr.boxes.conf.cpu().tolist())]
             for tid, (box, cls, conf) in assign_lightbars(tracks, dets).items():
                 lb_mem[tid] = (box, cls, conf, n, tracks[tid])
+                if cls == 0 and conf >= LIGHTBAR_GATE_CONF:
+                    lb_on_last[tid] = n
+
+        # Detektor sluzb co SERVICE_EVERY klatek; glos dla tracku dopasowanego po IoU.
+        if smodel is not None and n % SERVICE_EVERY == 0 and tracks:
+            sr = smodel.predict(frame, conf=SERVICE_CONF, imgsz=IMGSZ, device=sdev, verbose=False)[0]
+            sdets = [(b.tolist(), int(k), float(c)) for b, k, c in
+                     zip(sr.boxes.xyxy.cpu().numpy(), sr.boxes.cls.cpu().tolist(), sr.boxes.conf.cpu().tolist())]
+            for tid, (cls, conf) in match_detections(tracks, sdets).items():
+                votes.add(tid, cls, conf)
 
         # Zmiana numeru tracku przez ByteTrack: nowy track przejmuje historie zgubionego.
         for new_tid, old_tid in match_lost_tracks(tracks, hyst, n).items():
@@ -335,6 +429,10 @@ def run(args) -> dict:
             hyst.states[new_tid] = hyst.states.pop(old_tid)
             if old_tid in lb_mem:
                 lb_mem[new_tid] = lb_mem.pop(old_tid)
+            if old_tid in lb_on_last:
+                lb_on_last[new_tid] = lb_on_last.pop(old_tid)
+            if votes is not None:
+                votes.inherit(old_tid, new_tid)
 
         flash.set_frame(frame)
         cands: dict[int, tuple] = {}
@@ -371,7 +469,9 @@ def run(args) -> dict:
         suppressed |= flash.reflections([t for t, c in cands.items() if c[2] >= FLASH_ON])
         active: dict[int, dict] = {}
         for tid, (box, lb_box, score, roi_box, _) in cands.items():
-            flashing = score >= FLASH_ON and tid not in suppressed
+            lb_recent = n - lb_on_last.get(tid, -(10**9)) <= gate_frames
+            flashing = (score >= FLASH_ON and tid not in suppressed
+                        and service_gate(votes, tid, lb_recent))
             is_active = hyst.update(tid, n, flashing)
             st = hyst.states[tid]
             st.last_box = _ibox(box)
@@ -388,6 +488,10 @@ def run(args) -> dict:
         for tid, st in hyst.held(n, set(tracks)):
             active[tid] = {"confidence": st.last_conf, "box_2d": st.last_box,
                            "lightbar_box_2d": st.last_lightbar or st.last_box}
+        if votes is not None:
+            for tid, v in active.items():
+                lab = votes.label(tid)
+                v["label"] = SERVICE_NAMES.get(lab, "?") if lab is not None else "LIGHTBAR"
         active = dedupe_active(active)
         flash.step(max_age_frames=hyst.off_frames * 2)
 
@@ -426,6 +530,9 @@ def main(argv=None):
     p.add_argument("--lightbar", default=os.environ.get("LIGHTBAR_MODEL"),
                    help="model detektora lightbara (.onnx/.pt/katalog OpenVINO); opcjonalny")
     p.add_argument("--vehicle-model", default=os.environ.get("VEHICLE_MODEL", "yolo11n.pt"))
+    p.add_argument("--service-model", default=os.environ.get("SERVICE_MODEL"),
+                   help="detektor pojazdow sluzb (klasy 0-3 sluzby, 4 zwykly); alarm wymaga typu "
+                        "sluzby albo swiecacego lightbara; bez opcji tylko miganie")
     p.add_argument("--openvino", action="store_true",
                    help="eksportuj modele .pt do OpenVINO i uruchom przez OpenVINO")
     p.add_argument("--max-frames", type=int, default=0, help="przerwij po N klatkach (0 = calosc)")

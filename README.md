@@ -36,6 +36,7 @@ uv run python -m app.pipeline WIDEO.mp4 --out wynik.mp4 --json wynik.jsonl \
 | `--device CPU\|GPU\|NPU` | urządzenie; z OpenVINO mapowane na `cpu`/`xpu`/`npu` (ultralytics 8.4), bez OpenVINO: `cpu`, `mps` (Mac), `0` (CUDA) |
 | `--vehicle-model` | detektor pojazdów: `.pt`, `.onnx` albo katalog `*_openvino_model`; domyślnie `yolo11n.pt` (pobierany przez ultralytics, gdy go nie ma) |
 | `--lightbar` | opcjonalny detektor belki świetlnej: `.pt`, `.onnx` albo katalog OpenVINO; brak pliku = tylko detektor migania |
+| `--service-model` | opcjonalny detektor pojazdów służb (YOLO11n, klasy `0 policja`, `1 straz_pozarna`, `2 pogotowie`, `3 inne_sluzby`, `4 zwykly`); z nim alarm wymaga typu służby albo świecącego lightbara, bez niego zachowanie jak dotąd |
 | `--openvino` | eksportuje modele `.pt` do OpenVINO (raz, katalog obok pliku) i uruchamia przez OpenVINO |
 | `--max-frames N` | przerwij po N klatkach |
 
@@ -102,6 +103,20 @@ Detektor belki modyfikuje ocenę: `swiatla_wlaczone` z pewnością ≥ 0,5 dodaj
 (tylko gdy miganie już ma ocenę > 0), `swiatla_wylaczone` ≥ 0,5 odejmuje 0,2.
 Na testowanych filmach nie zmienił liczby klatek z alarmem; daje ciaśniejszą `lightbar_box_2d`.
 
+### Typ pojazdu (`--service-model`)
+
+COCO YOLO11n zostaje do śledzenia. Detektor służb (`pojazdy-legion-n640-20261201`,
+mAP50 0,762: policja 0,90, straż 0,94, pogotowie 0,95, zwykły 0,26) działa co
+`SERVICE_EVERY` klatek na całej klatce, a jego ramki są dopasowane do tracków po IoU ≥ 0,3.
+Każdy track zbiera ostatnie 30 trafień (klasa, pewność). Typ tracku to klasa o największej
+sumie pewności, a track „jest służbą”, gdy klasy 0–3 mają co najmniej 50% sumy pewności.
+
+Migający track daje alarm, gdy jest służbą **albo** detektor belki widział na nim
+`swiatla_wlaczone` z pewnością ≥ 0,5 w ostatnich 1,5 s. Druga furtka jest dla pojazdów,
+których detektor służb nie rozpozna (np. karetka w barwach z USA na wideo jury).
+Typ służby jest w etykiecie na wideo (`#3 POLICJA 0.81`, `LIGHTBAR`, gdy brak głosów);
+do JSON nie trafia.
+
 ### Histereza
 
 Track włącza alarm po 3 kolejnych klatkach z miganiem, gasi po 1 s bez migania.
@@ -131,6 +146,9 @@ Stałe na górze `app/flash.py` i `app/pipeline.py`, każdą można nadpisać zm
 | `MIN_BOX_FRAC` | 0,035 | minimalny krótszy bok pojazdu / szerokość klatki |
 | `VEHICLE_CONF`, `IMGSZ` | 0,25, 640 | próg i rozmiar wejścia YOLO |
 | `LIGHTBAR_EVERY`, `LIGHTBAR_CONF`, `LIGHTBAR_TTL` | 2, 0,25, 6 | detektor belki: co ile klatek, próg, ile klatek pamiętać ramkę |
+| `SERVICE_EVERY`, `SERVICE_CONF`, `SERVICE_MATCH_IOU` | 1, 0,25, 0,3 | detektor służb: co ile klatek, próg, IoU dopasowania do tracku |
+| `SERVICE_VOTES`, `SERVICE_SHARE` | 30, 0,5 | głosowanie typu: ile trafień, udział klas służb |
+| `LIGHTBAR_GATE_CONF`, `LIGHTBAR_GATE_S` | 0,5, 1,5 | furtka bez typu służby: pewność `swiatla_wlaczone`, jak długo ważna [s] |
 | `DEBUG_FLASH` | brak | `1` wypisuje oceny kolorów per track na stderr |
 
 ### Wyniki na MacBooku Air M1 (CPU, 8 GB)
@@ -166,10 +184,10 @@ Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem,
 | Śledzenie ByteTrack, numer na wideo | działa |
 | Detektor migania, `lightbar_box_2d` | działa, progi dobrane na 5 filmach na oko |
 | Detektor belki (ONNX, PT, OpenVINO) | wpięty, wpływ na alarm na testowanych filmach zerowy |
-| Testy `uv run pytest` | 18 testów bez modeli (sztuczne klatki numpy) |
+| Testy `uv run pytest` | 21 testów bez modeli (sztuczne klatki numpy, podstawione detekcje) |
 | OpenVINO na laptopie z Intelem (CPU, iGPU `xpu`, NPU) | niezweryfikowane |
 | Pomiar TTAL, F1, odsetka fałszywych alarmów na oznaczonych nagraniach | niezrobione, brak oznaczeń klatek |
-| Detektor typu pojazdu (karetka, policja, straż) | niezrobione; na razie COCO, więc alarm może dostać każdy pojazd z migającymi światłami |
+| Detektor typu pojazdu (`--service-model`) | wpięty, testy jednostkowe przechodzą; nieuruchomiony na filmach, bo dysk `/Volumes/filmy` z modelem i filmami odłączył się przed pomiarem; tabela wyników wyżej jest bez tej opcji |
 
 Znane ograniczenia: lampy w grillu lub zderzaku (poniżej górnych 40% ramki) nie są
 brane pod uwagę; światła stop małych aut obok radiowozu dają pojedyncze fałszywe alarmy.
