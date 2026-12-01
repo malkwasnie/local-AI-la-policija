@@ -35,6 +35,11 @@ LIGHTBAR_OFF_PENALTY = _env_f("LIGHTBAR_OFF_PENALTY", 0.2)
 LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
 # Klasy belki, ktorych ramka trafia do lightbar_box_2d pojazdu w alarmie:
 # 0 swiatla_wlaczone, 1 swiatla_wylaczone, 2 detektor zapasowy (belka bez stanu wl./wyl.).
+# Ramka belki z detektora migania (app.flash: obszar migajacych pikseli w gornej czesci ramki
+# pojazdu), gdy detektor belki nie dal ramki swiatla_wlaczone: 1 = wlaczone, 0 = wylaczone.
+# Kolejnosc zrodel: lightbar-legion (klasy 0/1) -> miganie -> detektor zapasowy (klasa 2).
+LIGHTBAR_FLASH_BOX = bool(int(_env_f("LIGHTBAR_FLASH_BOX", 0)))
+LIGHTBAR_FLASH_MIN_PX = int(_env_f("LIGHTBAR_FLASH_MIN_PX", 4))  # min. bok ramki z migania
 LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
@@ -48,6 +53,8 @@ SERVICE_SHARE = _env_f("SERVICE_SHARE", 0.5)  # udzial pewnosci klas sluzb wsrod
 # Furtka bez typu sluzby: lightbar swiatla_wlaczone z wysoka pewnoscia w ostatnich LIGHTBAR_GATE_S s.
 LIGHTBAR_GATE_CONF = _env_f("LIGHTBAR_GATE_CONF", 0.5)
 LIGHTBAR_GATE_S = _env_f("LIGHTBAR_GATE_S", 1.5)
+
+LB_FALLBACK = 2  # klasa belki z detektora zapasowego (bez stanu wl./wyl.)
 
 Det = tuple[list[float], int, float]  # (box xyxy, klasa, pewnosc)
 
@@ -312,6 +319,7 @@ class Decider:
         self.flash = FlashDetector(fps=self.fps)
         self.hyst = Hysteresis(off_frames=max(1, int(round(OFF_S * self.fps))))
         self.lb_mem: dict[int, tuple[list[float], int, float, int, list[float]]] = {}
+        self.flash_mem: dict[int, tuple[list[int], int, list[float]]] = {}  # ramka z migania, klatka, pojazd
         self.lb_on_last: dict[int, int] = {}  # ostatnia klatka z swiatla_wlaczone >= LIGHTBAR_GATE_CONF
         self.gate_frames = max(1, int(round(LIGHTBAR_GATE_S * self.fps)))
         self.votes: TypeVotes | None = TypeVotes() if use_service or strict else None
@@ -343,6 +351,8 @@ class Decider:
             hyst.states[new_tid] = hyst.states.pop(old_tid)
             if old_tid in lb_mem:
                 lb_mem[new_tid] = lb_mem.pop(old_tid)
+            if old_tid in self.flash_mem:
+                self.flash_mem[new_tid] = self.flash_mem.pop(old_tid)
             if old_tid in lb_on_last:
                 lb_on_last[new_tid] = lb_on_last.pop(old_tid)
             if votes is not None:
@@ -393,9 +403,22 @@ class Decider:
                     score = min(1.0, score + LIGHTBAR_BOOST)
                 elif mcls == 1 and mconf >= LIGHTBAR_ON_BOOST_CONF:
                     score = max(0.0, score - LIGHTBAR_OFF_PENALTY)
-                if mcls in LIGHTBAR_BOX_CLASSES:
+                if mcls in LIGHTBAR_BOX_CLASSES - {LB_FALLBACK}:
                     lb_box = det_box
                     lb_seen = mem[3]
+            fb = fr.lightbar_box
+            if fb is not None and min(fb[2] - fb[0], fb[3] - fb[1]) >= LIGHTBAR_FLASH_MIN_PX:
+                self.flash_mem[tid] = (fb, n, box)
+            fm = self.flash_mem.get(tid)
+            if lb_box is None and LIGHTBAR_FLASH_BOX and fm and n - fm[1] <= LIGHTBAR_TTL:
+                # Ramka pikseli migajacych w gornej czesci pojazdu, przesuwana razem z pojazdem.
+                fdx, fdy = box[0] - fm[2][0], box[1] - fm[2][1]
+                lb_box = [fm[0][0] + fdx, fm[0][1] + fdy, fm[0][2] + fdx, fm[0][3] + fdy]
+                lb_seen = fm[1]
+            if lb_box is None and mem and n - mem[3] <= LIGHTBAR_TTL and mem[1] == LB_FALLBACK \
+                    and LB_FALLBACK in LIGHTBAR_BOX_CLASSES:
+                lb_box = det_box
+                lb_seen = mem[3]
             # Pojazd uciety przez krawedz kadru: ksztalt obszaru zmienia sie z klatki na klatke.
             if touches_edge(box, frame.shape):
                 score = min(score, 0.49)

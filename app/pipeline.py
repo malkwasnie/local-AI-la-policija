@@ -31,6 +31,7 @@ from pathlib import Path
 import cv2
 
 from app.decision import (  # noqa: F401  (stare nazwy eksportowane dla testow i wariantu DL Streamer)
+    LB_FALLBACK,
     SERVICE_NAMES,
     Decider,
     Hysteresis,
@@ -77,7 +78,6 @@ LIGHTBAR_UPSCALE = bool(int(_env_f("LIGHTBAR_UPSCALE", 1)))
 LIGHTBAR_FALLBACK = os.environ.get("LIGHTBAR_FALLBACK", "0").strip()
 LIGHTBAR_FALLBACK_CONF = _env_f("LIGHTBAR_FALLBACK_CONF", 0.25)
 LIGHTBAR_FALLBACK_CLASS = 3  # lightbar w yolo26n-512px-40ep
-LB_FALLBACK = 2  # klasa belki z detektora zapasowego w Decider: ramka bez stanu wl./wyl.
 # Detektor pojazdow sluzb (opcjonalny, --service-model): co ile klatek i prog pewnosci.
 SERVICE_EVERY = int(_env_f("SERVICE_EVERY", 1))
 SERVICE_CONF = _env_f("SERVICE_CONF", 0.25)

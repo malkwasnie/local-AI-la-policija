@@ -40,7 +40,7 @@ def stats(jury: list[dict]) -> dict:
 
 def main() -> None:
     wariant, dev, src = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-    filmy = sys.argv[4:] or sorted(p.name for p in src.glob("*.mp4"))
+    filmy = sys.argv[4:] or sorted(p.name for p in src.glob("*.mp4") if not p.name.startswith("._"))
     out = Path("wyniki/belki") / wariant
     out.mkdir(parents=True, exist_ok=True)
     backend = os.environ.get("POMIAR_BACKEND", "auto")

@@ -205,3 +205,27 @@ def test_belka_wylaczona_bez_ramki_domyslnie(monkeypatch):
 
     assert boxes_for({0, 2}) and all(b is None for b in boxes_for({0, 2}))
     assert all(b == [240, 105, 360, 135] for b in boxes_for({0, 1, 2}))
+
+
+def test_ramka_belki_z_migania(monkeypatch):
+    """LIGHTBAR_FLASH_BOX=1: bez detekcji belki lightbar_box_2d to obszar migajacych pikseli
+    (w gornej czesci ramki pojazdu); domyslnie wylaczone. Detekcja belki ma pierwszenstwo."""
+    def boxes(flag, lb_fn=None):
+        monkeypatch.setattr(decision, "LIGHTBAR_FLASH_BOX", flag)
+        d = Decider(FPS, W, H, strict=True)
+        out = []
+        for i in range(40):
+            rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)}, lightbar_fn=lb_fn)
+            out += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
+        return out
+
+    assert boxes(False) and all(b is None for b in boxes(False))
+    got = [b for b in boxes(True) if b is not None]
+    assert got
+    for x1, y1, x2, y2 in got:
+        # Migajace pola: x 240..360, y 110..130; ROI to gorne 40% ramki (y 100..180).
+        assert BOX[0] <= x1 < x2 <= BOX[2] and BOX[1] <= y1 < y2 <= BOX[1] + 0.4 * (BOX[3] - BOX[1])
+        assert x1 < 360 and x2 > 240 and y1 < 130 and y2 > 110  # na migajacych polach
+    det = [240.0, 105.0, 360.0, 115.0]
+    withdet = boxes(True, lambda b: {t: [(det, 0, 0.9)] for t in b})
+    assert all(b == [240, 105, 360, 115] for b in withdet if b is not None)
