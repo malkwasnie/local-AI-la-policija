@@ -253,3 +253,14 @@ def test_alarm_z_belki_bez_migania(monkeypatch):
     assert alarms(True, cls=1) == 0
     assert alarms(True, conf=0.3) == 0
     assert alarms(True, typ=4) == 0
+
+
+def test_wygladzanie_ramki_belki(monkeypatch):
+    """LIGHTBAR_EMA=0,5: druga detekcja przesunieta o 10 px daje ramke w polowie drogi."""
+    monkeypatch.setattr(decision, "LIGHTBAR_EMA", 0.5)
+    d = Decider(FPS, W, H, strict=True)
+    boxes = [[240.0, 105.0, 360.0, 135.0], [250.0, 105.0, 370.0, 135.0]]
+    for i in range(2):
+        d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)},
+               lightbar_fn=lambda b, k=i: {t: [(boxes[k], 0, 0.9)] for t in b})
+    assert d.lb_mem[1][0] == [245.0, 105.0, 365.0, 135.0]

@@ -32,6 +32,7 @@ import cv2
 
 from app.decision import (  # noqa: F401  (stare nazwy eksportowane dla testow i wariantu DL Streamer)
     LB_FALLBACK,
+    LIGHTBAR_TTL,
     SERVICE_NAMES,
     Decider,
     Hysteresis,
@@ -473,7 +474,8 @@ class PojazdyDetector:
 # ---------------------------------------------------------------- rysowanie
 
 
-LIGHTBAR_DRAW_AGE = 2  # detektor belki dziala co 2 klatki; ramki starsze nie sa rysowane
+# Ramki belki rysowane przez tyle klatek od detekcji (przesuwane z pojazdem); domyslnie LIGHTBAR_TTL.
+LIGHTBAR_DRAW_AGE = int(_env_f("LIGHTBAR_DRAW_AGE", LIGHTBAR_TTL))
 
 
 def current_lightbars(lb_mem: dict, tracks: dict, n: int) -> list[tuple[list[int], int, float]]:

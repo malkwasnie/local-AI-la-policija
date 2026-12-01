@@ -47,6 +47,9 @@ LIGHTBAR_ALARM = bool(int(_env_f("LIGHTBAR_ALARM", 0)))
 LIGHTBAR_ALARM_K = int(_env_f("LIGHTBAR_ALARM_K", 3))
 LIGHTBAR_ALARM_M = int(_env_f("LIGHTBAR_ALARM_M", 10))
 LIGHTBAR_ALARM_CONF = _env_f("LIGHTBAR_ALARM_CONF", 0.4)
+# Wygladzanie ramki belki: nowa detekcja tej samej klasy na tym samym miejscu (IoU >= 0,2 z poprzednia,
+# przesunieta z pojazdem) = a * nowa + (1 - a) * poprzednia. 1 = bez wygladzania.
+LIGHTBAR_EMA = _env_f("LIGHTBAR_EMA", 1.0)
 LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
@@ -333,6 +336,7 @@ class Decider:
         self.votes: TypeVotes | None = TypeVotes() if use_service or strict else None
         self.strict = strict
         self.n = 0
+        self.lightbar_without_alarm = False  # po step(): belka wl. na tracku bez alarmu
         self.strobe_energy = 0.0  # najwyzsza ocena migania z app.flash w ostatniej klatce (0..1)
 
     def step(self, frame_bgr: np.ndarray, tracks: dict[int, list[float]], confs: dict[int, float],
@@ -391,6 +395,12 @@ class Decider:
             hit = tid in lb_assigned and lb_assigned[tid][1] == 0 and lb_assigned[tid][2] >= LIGHTBAR_ALARM_CONF
             self.lb_hits.setdefault(tid, deque(maxlen=LIGHTBAR_ALARM_M)).append(int(hit))
         for tid, (box, cls, conf) in lb_assigned.items():
+            prev = lb_mem.get(tid)
+            if LIGHTBAR_EMA < 1 and prev and prev[1] == cls and n - prev[3] <= LIGHTBAR_TTL:
+                pdx, pdy = tracks[tid][0] - prev[4][0], tracks[tid][1] - prev[4][1]
+                old_box = [prev[0][0] + pdx, prev[0][1] + pdy, prev[0][2] + pdx, prev[0][3] + pdy]
+                if iou(old_box, box) >= 0.2:
+                    box = [LIGHTBAR_EMA * b + (1 - LIGHTBAR_EMA) * o for b, o in zip(box, old_box)]
             lb_mem[tid] = (box, cls, conf, n, tracks[tid])
             if cls == 0 and conf >= LIGHTBAR_GATE_CONF:
                 lb_on_last[tid] = n
@@ -495,6 +505,10 @@ class Decider:
         active = dedupe_active(active)
         flash.step(max_age_frames=hyst.off_frames * 2)
 
+        # Do pomiarow: track z detekcja belki swiatla_wlaczone (nie starsza niz LIGHTBAR_TTL), bez alarmu.
+        self.lightbar_without_alarm = any(
+            m[1] == 0 and n - m[3] <= LIGHTBAR_TTL and t in tracks and t not in active
+            for t, m in lb_mem.items())
         rec = build_record(n, list(active.values()))
         self.strobe_energy = float(strobe)
         self.n += 1
