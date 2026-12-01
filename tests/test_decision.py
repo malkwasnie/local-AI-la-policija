@@ -164,3 +164,44 @@ def test_wiek_ramki_belki_od_detekcji():
         if i > det_n + decision.LIGHTBAR_TTL and any("lightbar_box_2d" in v for v in rec["vehicles"]):
             late_boxes.append(i)
     assert late_boxes == []
+
+
+def test_belka_z_detektora_zapasowego_daje_ramke_bez_premii():
+    """Klasa 2 (detektor zapasowy, bez stanu wl./wyl.): ramka w lightbar_box_2d pojazdu w alarmie,
+    ale ocena migania i pierwszy alarm jak bez detektora belki (brak premii LIGHTBAR_BOOST)."""
+    lb_box = [240.0, 105.0, 360.0, 135.0]
+
+    def run(cls):
+        d = Decider(FPS, W, H, strict=True)
+        recs = []
+        for i in range(40):
+            rec, act = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)},
+                              lightbar_fn=(lambda boxes: {t: [(lb_box, cls, 0.9)] for t in boxes}) if cls is not None else None)
+            recs.append((rec, act))
+        return recs
+
+    z2, bez = run(2), run(None)
+    first = [next(i for i, (r, _) in enumerate(x) if r["emergency_active"]) for x in (z2, bez)]
+    assert first[0] == first[1]
+    on = [r for r, _ in z2 if r["emergency_active"]]
+    assert on and all(v["lightbar_box_2d"] == [240, 105, 360, 135] for r in on for v in r["vehicles"])
+    for (_, a), (_, b) in zip(z2, bez):
+        for t in a.keys() & b.keys():
+            assert a[t]["score"] == b[t]["score"]
+
+
+def test_belka_wylaczona_bez_ramki_domyslnie(monkeypatch):
+    lb_box = [240.0, 105.0, 360.0, 135.0]
+
+    def boxes_for(classes):
+        monkeypatch.setattr(decision, "LIGHTBAR_BOX_CLASSES", classes)
+        d = Decider(FPS, W, H, strict=True)
+        out = []
+        for i in range(40):
+            rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)},
+                            lightbar_fn=lambda boxes: {t: [(lb_box, 1, 0.3)] for t in boxes})
+            out += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
+        return out
+
+    assert boxes_for({0, 2}) and all(b is None for b in boxes_for({0, 2}))
+    assert all(b == [240, 105, 360, 135] for b in boxes_for({0, 1, 2}))

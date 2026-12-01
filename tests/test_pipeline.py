@@ -247,6 +247,71 @@ def test_mapowanie_wycinek_na_klatke():
     assert crop_to_frame([([10, 5, 50, 20], 0, 0.8)], [85, 92, 315, 208]) == [([95, 97, 135, 112], 0, 0.8)]
 
 
+def test_wycinek_gorny_pod_belke():
+    from app.pipeline import lightbar_crop_box, top_box
+
+    # Ramka 200 x 100: gora od 10 px nad ramka do 60% wysokosci, szerokosc x1,2 wokol srodka.
+    assert top_box([100, 100, 300, 200], 1000, 1000, top=0.6, above=0.1, widen=1.2) == [80, 90, 320, 160]
+    # Przy krawedzi: przyciete do kadru.
+    assert top_box([0, 5, 200, 105], 210, 1000, top=0.6, above=0.1, widen=1.2) == [0, 0, 210, 65]
+    assert lightbar_crop_box([100, 100, 300, 200], 1000, 1000, "ramka") == [85, 92, 315, 208]
+    with pytest.raises(ValueError, match="LIGHTBAR_CROP"):
+        lightbar_crop_box([100, 100, 300, 200], 1000, 1000, "xyz")
+
+
+def test_dopelnienie_bez_powiekszenia_i_przyciecie():
+    import numpy as np
+
+    from app.pipeline import clip_dets, pad_to
+
+    img = np.zeros((100, 300, 3), np.uint8)
+    out = pad_to(img, 640)
+    assert out.shape == (640, 640, 3) and (out[:100, :300] == 0).all() and (out[100:] == 114).all()
+    big = np.zeros((700, 300, 3), np.uint8)
+    assert pad_to(big, 640).shape == (700, 640, 3)
+    # Ramki z dopelnienia przyciete do obrazu, ramki w calosci na szarym odrzucone.
+    assert clip_dets([([280, 90, 320, 120], 0, 0.9), ([400, 400, 500, 450], 0, 0.8)], 300, 100) == \
+        [([280, 90, 300, 100], 0, 0.9)]
+
+
+def test_detektor_zapasowy_tylko_gdy_brak_belki_wlaczonej(monkeypatch):
+    import numpy as np
+
+    import app.pipeline as pl
+
+    det = pl.PojazdyDetector.__new__(pl.PojazdyDetector)
+    det.lightbar_calls = det.fallback_calls = 0
+    det.fmodel = object()
+    main_out = {}
+    det.predict_lightbar = lambda crop: main_out["v"]
+    det.predict_fallback = lambda crop: [([5, 5, 40, 15], pl.LB_FALLBACK, 0.6)]
+    monkeypatch.setattr(pl, "LIGHTBAR_CROP", "ramka")
+    frame = np.zeros((360, 640, 3), np.uint8)
+    boxes = {1: [100, 100, 300, 200]}  # wycinek ramka +15%: [85, 92, 315, 208]
+    main_out["v"] = [([5, 5, 40, 15], 0, 0.9)]
+    assert det.lightbar_crops(frame, 0, boxes) == {1: [([90, 97, 125, 107], 0, 0.9)]}
+    assert det.fallback_calls == 0
+    main_out["v"] = [([5, 5, 40, 15], 1, 0.4)]
+    out = det.lightbar_crops(frame, 0, boxes)
+    assert det.fallback_calls == 1
+    assert out == {1: [([90, 97, 125, 107], 1, 0.4), ([90, 97, 125, 107], pl.LB_FALLBACK, 0.6)]}
+    # Bez modelu zapasowego: tylko wynik lightbar-legion.
+    det.fmodel = None
+    assert det.lightbar_crops(frame, 0, boxes) == {1: [([90, 97, 125, 107], 1, 0.4)]}
+
+
+def test_backend_auto_wg_trybu(monkeypatch):
+    import app.pipeline as pl
+
+    monkeypatch.delenv("INTEL_PIPELINE_BACKEND", raising=False)
+    monkeypatch.delenv("POJAZDY_AUTO_BACKEND", raising=False)
+    assert pl.auto_backend("coco") == "auto"
+    monkeypatch.setenv("POJAZDY_AUTO_BACKEND", "auto")
+    assert pl.auto_backend("pojazdy") == "auto"
+    monkeypatch.setenv("INTEL_PIPELINE_BACKEND", "dlstreamer")
+    assert pl.auto_backend("pojazdy") == "dlstreamer"
+
+
 class _FakeBoxes:
     def __init__(self, rows):
         import torch
