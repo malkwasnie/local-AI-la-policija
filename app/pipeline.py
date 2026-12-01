@@ -62,6 +62,22 @@ IMGSZ = int(_env_f("IMGSZ", 640))
 # Detektor lightbara: co ile klatek i prog pewnosci.
 LIGHTBAR_EVERY = int(_env_f("LIGHTBAR_EVERY", 2))
 LIGHTBAR_CONF = _env_f("LIGHTBAR_CONF", 0.25)
+# Wycinek pod detektor belki (tryb pojazdy): "ramka" = cala ramka tracku powiekszona
+# o LIGHTBAR_CROP_EXPAND; "gora" = gorna czesc ramki (LIGHTBAR_CROP_TOP wysokosci, od
+# LIGHTBAR_CROP_ABOVE wysokosci nad ramka), szerokosc x LIGHTBAR_CROP_WIDEN.
+LIGHTBAR_CROP = os.environ.get("LIGHTBAR_CROP", "ramka").strip().lower()
+LIGHTBAR_CROP_TOP = _env_f("LIGHTBAR_CROP_TOP", 0.6)
+LIGHTBAR_CROP_ABOVE = _env_f("LIGHTBAR_CROP_ABOVE", 0.1)
+LIGHTBAR_CROP_WIDEN = _env_f("LIGHTBAR_CROP_WIDEN", 1.15)
+# 0: wycinek mniejszy niz wejscie modelu nie jest powiekszany (dopelnienie szarym do IMGSZ).
+LIGHTBAR_UPSCALE = bool(int(_env_f("LIGHTBAR_UPSCALE", 1)))
+# Zapasowy detektor belki (yolo26n-512px-40ep, klasa 3 lightbar, bez stanu wl./wyl.):
+# uruchamiany na tym samym wycinku, gdy lightbar-legion nie dal ramki swiatla_wlaczone.
+# 1 = model z models/ (LIGHTBAR_FALLBACK_MODEL), 0 = wylaczony.
+LIGHTBAR_FALLBACK = os.environ.get("LIGHTBAR_FALLBACK", "0").strip()
+LIGHTBAR_FALLBACK_CONF = _env_f("LIGHTBAR_FALLBACK_CONF", 0.25)
+LIGHTBAR_FALLBACK_CLASS = 3  # lightbar w yolo26n-512px-40ep
+LB_FALLBACK = 2  # klasa belki z detektora zapasowego w Decider: ramka bez stanu wl./wyl.
 # Detektor pojazdow sluzb (opcjonalny, --service-model): co ile klatek i prog pewnosci.
 SERVICE_EVERY = int(_env_f("SERVICE_EVERY", 1))
 SERVICE_CONF = _env_f("SERVICE_CONF", 0.25)
@@ -78,10 +94,12 @@ DEFAULT_MODELS = {
     "lightbar": ("LIGHTBAR_MODEL", "lightbar-legion-n640-20261201_openvino_model"),
     "service": ("SERVICE_MODEL", "pojazdy-legion-n640-20261201_openvino_model"),
     "coco": ("COCO_MODEL", "yolo11n_openvino_model"),
+    "fallback": ("LIGHTBAR_FALLBACK_MODEL", "yolo26n-512px-40ep_openvino_model"),
 }
 # Oczekiwana liczba klas i rozmiar wejscia (sprawdzane w metadata.yaml i po wczytaniu modelu).
-EXPECTED_CLASSES = {"vehicle": 5, "service": 5, "lightbar": 2, "coco": 80}
+EXPECTED_CLASSES = {"vehicle": 5, "service": 5, "lightbar": 2, "coco": 80, "fallback": 4}
 EXPECTED_IMGSZ = 640
+IMGSZ_BY_KIND = {"fallback": 512}  # wyjatki od EXPECTED_IMGSZ
 DEVICES = ("AUTO", "CPU", "GPU", "NPU")
 
 
@@ -179,8 +197,9 @@ def check_model_metadata(path: str | Path, kind: str) -> dict | None:
                          f"oczekiwano {want}. Zly model w {DEFAULT_MODELS[kind][0]}?")
     imgsz = meta.get("imgsz")
     sizes = imgsz if isinstance(imgsz, list) else [imgsz]
-    if any(int(v) != EXPECTED_IMGSZ for v in sizes if v is not None) or imgsz is None:
-        raise ValueError(f"{f}: imgsz={imgsz}, oczekiwano {EXPECTED_IMGSZ}x{EXPECTED_IMGSZ}.")
+    want_sz = IMGSZ_BY_KIND.get(kind, EXPECTED_IMGSZ)
+    if any(int(v) != want_sz for v in sizes if v is not None) or imgsz is None:
+        raise ValueError(f"{f}: imgsz={imgsz}, oczekiwano {want_sz}x{want_sz}.")
     return meta
 
 
@@ -251,6 +270,55 @@ def expand_box(box, width: int, height: int, frac: float = LIGHTBAR_CROP_EXPAND)
     dx, dy = (x2 - x1) * frac / 2, (y2 - y1) * frac / 2
     return [max(0, int(x1 - dx)), max(0, int(y1 - dy)),
             min(width, int(round(x2 + dx))), min(height, int(round(y2 + dy)))]
+
+
+def top_box(box, width: int, height: int, top: float = LIGHTBAR_CROP_TOP, above: float = LIGHTBAR_CROP_ABOVE,
+            widen: float = LIGHTBAR_CROP_WIDEN) -> list[int]:
+    """Gorna czesc ramki pojazdu pod detektor belki, w kadrze.
+
+    Wysokosc: od `above` wysokosci ramki nad gorna krawedzia do `top` wysokosci w dol;
+    szerokosc: x `widen` wokol srodka. Belka zajmuje wtedy wiekszy ulamek wejscia modelu.
+    """
+    x1, y1, x2, y2 = (float(v) for v in box)
+    bw, bh = x2 - x1, y2 - y1
+    cx, half = (x1 + x2) / 2, bw * widen / 2
+    return [max(0, int(cx - half)), max(0, int(y1 - above * bh)),
+            min(width, int(round(cx + half))), min(height, int(round(y1 + top * bh)))]
+
+
+def lightbar_crop_box(box, width: int, height: int, kind: str | None = None) -> list[int]:
+    """Wycinek pod detektor belki wg LIGHTBAR_CROP (ramka albo gora)."""
+    kind = kind or LIGHTBAR_CROP
+    if kind == "gora":
+        return top_box(box, width, height)
+    if kind == "ramka":
+        return expand_box(box, width, height)
+    raise ValueError(f"LIGHTBAR_CROP={kind!r}: ramka albo gora.")
+
+
+def pad_to(img, size: int):
+    """Obraz mniejszy niz size x size dopelniony szarym (114) w prawo i w dol, bez skalowania.
+
+    Wspolrzedne detekcji na wyniku sa wspolrzednymi obrazu wejsciowego (lewy gorny rog w 0, 0).
+    """
+    import numpy as np
+
+    h, w = img.shape[:2]
+    if h >= size and w >= size:
+        return img
+    out = np.full((max(h, size), max(w, size), 3), 114, dtype=img.dtype)
+    out[:h, :w] = img
+    return out
+
+
+def clip_dets(dets, w: int, h: int) -> list[tuple[list[float], int, float]]:
+    """Ramki przyciete do obrazu w x h; ramki calkiem poza nim odrzucone."""
+    out = []
+    for b, cls, conf in dets:
+        x1, y1, x2, y2 = max(0.0, b[0]), max(0.0, b[1]), min(float(w), b[2]), min(float(h), b[3])
+        if x2 - x1 >= 1 and y2 - y1 >= 1:
+            out.append(([x1, y1, x2, y2], cls, conf))
+    return out
 
 
 def crop_to_frame(dets, crop_box) -> list[tuple[list[float], int, float]]:
@@ -329,21 +397,39 @@ class PojazdyDetector:
 
     mode = "pojazdy"
     use_service = True
+    fmodel = None  # detektor zapasowy belki (LIGHTBAR_FALLBACK), domyslnie brak
+    fallback_calls = 0
 
-    def __init__(self, vehicle_model: str, lightbar: str, device: str, openvino: bool):
+    def __init__(self, vehicle_model: str, lightbar: str, device: str, openvino: bool,
+                 fallback: str | None = None):
         self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "vehicle")
         self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar")
+        self.fmodel, self.fdev = load_model(fallback, device, openvino, "fallback") if fallback else (None, None)
         self.device = self.vdev
         self.name = "OpenVINO" if is_openvino_path(vehicle_model) or openvino else "PyTorch"
         self.lightbar_calls = 0  # liczba wycinkow przepuszczonych przez detektor belki
+        self.fallback_calls = 0  # wywolania detektora zapasowego
 
     def track(self, frame):
         return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=VEHICLE_CONF,
                                  imgsz=IMGSZ, device=self.vdev, verbose=False)[0]
 
     def predict_lightbar(self, crop):
-        return _dets(self.lmodel.predict(crop, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
+        h, w = crop.shape[:2]
+        img = crop if LIGHTBAR_UPSCALE else pad_to(crop, IMGSZ)
+        dets = _dets(self.lmodel.predict(img, conf=LIGHTBAR_CONF, imgsz=IMGSZ, device=self.ldev,
                                          verbose=False)[0])
+        return dets if img is crop else clip_dets(dets, w, h)
+
+    def predict_fallback(self, crop):
+        """Detektor zapasowy: tylko klasa lightbar, zwracana jako LB_FALLBACK (bez stanu wl./wyl.)."""
+        sz = IMGSZ_BY_KIND["fallback"]
+        h, w = crop.shape[:2]
+        img = crop if LIGHTBAR_UPSCALE else pad_to(crop, sz)
+        dets = _dets(self.fmodel.predict(img, conf=LIGHTBAR_FALLBACK_CONF, imgsz=sz, device=self.fdev,
+                                         classes=[LIGHTBAR_FALLBACK_CLASS], verbose=False)[0])
+        dets = [(b, LB_FALLBACK, c) for b, k, c in dets if k == LIGHTBAR_FALLBACK_CLASS]
+        return dets if img is crop else clip_dets(dets, w, h)
 
     def __call__(self, frame, n: int) -> FrameDets:
         res = self.track(frame)
@@ -361,19 +447,26 @@ class PojazdyDetector:
     def lightbar_crops(self, frame, n: int, boxes: dict[int, list[float]]):
         """Detektor belki na wycinkach trackow sluzb; {track_id: [(box, klasa, pewnosc)]} albo None.
 
-        Co LIGHTBAR_EVERY klatek; ramka powiekszona o LIGHTBAR_CROP_EXPAND i przycieta do kadru,
+        Co LIGHTBAR_EVERY klatek; wycinek wg LIGHTBAR_CROP (lightbar_crop_box), przyciety do kadru,
         wyniki przeliczone na piksele klatki. Wycinki po kolei (model OpenVINO ma batch 1).
+        Gdy lightbar-legion nie dal ramki swiatla_wlaczone, a detektor zapasowy jest wczytany,
+        ten sam wycinek idzie do niego (klasa LB_FALLBACK).
         """
         if n % LIGHTBAR_EVERY != 0 or not boxes:
             return None
         h, w = frame.shape[:2]
         out: dict[int, list] = {}
         for tid, box in boxes.items():
-            cb = expand_box(box, w, h)
+            cb = lightbar_crop_box(box, w, h)
             if cb[2] - cb[0] < 8 or cb[3] - cb[1] < 8:
                 continue
+            crop = frame[cb[1]:cb[3], cb[0]:cb[2]]
             self.lightbar_calls += 1
-            out[tid] = crop_to_frame(self.predict_lightbar(frame[cb[1]:cb[3], cb[0]:cb[2]]), cb)
+            dets = self.predict_lightbar(crop)
+            if self.fmodel is not None and not any(cls == 0 for _, cls, _ in dets):
+                self.fallback_calls += 1
+                dets = dets + self.predict_fallback(crop)
+            out[tid] = crop_to_frame(dets, cb)
         return out
 
 
@@ -413,9 +506,9 @@ def draw(frame, all_tracks, active, fps, emergency, label: str | None = None,
             cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
     # Wszystkie swieze wykrycia belki: wlaczone zolta cienka ramka, wylaczone szara.
     for (lx1, ly1, lx2, ly2), cls, conf in lightbars or []:
-        color = (0, 255, 255) if cls == 0 else (170, 170, 170)
+        color = {0: (0, 255, 255), LB_FALLBACK: (0, 165, 255)}.get(cls, (170, 170, 170))
         cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), color, 1)
-        txt = f"belka {'wl' if cls == 0 else 'wyl'} {conf:.2f}"
+        txt = f"belka {({0: 'wl', LB_FALLBACK: 'z2'}).get(cls, 'wyl')} {conf:.2f}"
         cv2.putText(frame, txt, (lx1, ly2 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     h = frame.shape[0]
     scale = max(0.6, h / 1080 * 1.2)
@@ -587,8 +680,11 @@ def build_detector(mode: str | None, device: str, openvino: bool = True, *, vehi
     """
     mode = get_mode(mode)
     if mode == "pojazdy":
+        fallback = None
+        if LIGHTBAR_FALLBACK not in {"", "0"}:
+            fallback = LIGHTBAR_FALLBACK if LIGHTBAR_FALLBACK != "1" else find_model("fallback")
         return PojazdyDetector(vehicle or find_model("vehicle"), lightbar or find_model("lightbar"),
-                               device, openvino)
+                               device, openvino, fallback=fallback)
     lightbar = lightbar or find_model("lightbar", required=False)
     service = service or find_model("service", required=False)
     return CocoDetector(vehicle or find_model("coco"), lightbar, service, device, openvino)
@@ -598,12 +694,26 @@ def _openvino_detector(device: str):
     return build_detector(None, device, openvino=True)
 
 
+def auto_backend(mode: str | None = None) -> str:
+    """Backend dla backend="auto": INTEL_PIPELINE_BACKEND, gdy ustawiona; inaczej wg trybu.
+
+    pojazdy: POJAZDY_AUTO_BACKEND (domyslnie "auto" = DL Streamer, gdy dostepny).
+    coco: "auto" (DL Streamer, gdy dostepny, inaczej OpenVINO).
+    """
+    env = os.environ.get("INTEL_PIPELINE_BACKEND", "").strip().lower()
+    if env:
+        return env
+    if get_mode(mode) == "pojazdy":
+        return os.environ.get("POJAZDY_AUTO_BACKEND", "auto").strip().lower()
+    return "auto"
+
+
 def make_detector(backend: str, video: str, device: str, fps: float, width: int, height: int):
     """Zwraca (detektor, nazwa backendu). backend: auto, openvino, dlstreamer."""
     from app import dlstreamer
 
     if backend == "auto":
-        backend = os.environ.get("INTEL_PIPELINE_BACKEND", "auto")
+        backend = auto_backend()
     if backend not in {"auto", "openvino", "dlstreamer"}:
         raise ValueError(f"Nieznany backend {backend!r}: auto, openvino albo dlstreamer.")
     if backend in {"auto", "dlstreamer"}:

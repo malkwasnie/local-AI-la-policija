@@ -33,6 +33,9 @@ LIGHTBAR_ON_BOOST_CONF = _env_f("LIGHTBAR_ON_BOOST_CONF", 0.5)
 LIGHTBAR_BOOST = _env_f("LIGHTBAR_BOOST", 0.15)
 LIGHTBAR_OFF_PENALTY = _env_f("LIGHTBAR_OFF_PENALTY", 0.2)
 LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
+# Klasy belki, ktorych ramka trafia do lightbar_box_2d pojazdu w alarmie:
+# 0 swiatla_wlaczone, 1 swiatla_wylaczone, 2 detektor zapasowy (belka bez stanu wl./wyl.).
+LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
 FLASH_ON = _env_f("FLASH_ON", 0.5)  # prog score migania dla jednej klatki
@@ -390,7 +393,7 @@ class Decider:
                     score = min(1.0, score + LIGHTBAR_BOOST)
                 elif mcls == 1 and mconf >= LIGHTBAR_ON_BOOST_CONF:
                     score = max(0.0, score - LIGHTBAR_OFF_PENALTY)
-                if mcls == 0:
+                if mcls in LIGHTBAR_BOX_CLASSES:
                     lb_box = det_box
                     lb_seen = mem[3]
             # Pojazd uciety przez krawedz kadru: ksztalt obszaru zmienia sie z klatki na klatke.
