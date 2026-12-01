@@ -1,0 +1,22 @@
+[project]
+name = "local-ai-la-policija"
+version = "0.1.0"
+description = "Wykrywanie aktywnych pojazdow uprzywilejowanych na wideo, lokalnie (YOLO + detektor migania)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ultralytics>=8.3",
+    "opencv-python>=4.9",
+    "numpy>=1.26",
+    "lap>=0.5",
+    "openvino>=2024.4",
+    "onnxruntime>=1.18",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
