@@ -252,8 +252,8 @@ Co pokazuje po analizie:
   z `psutil` z chwili odświeżenia strony.
 
 Sygnał dźwiękowy jest domyślnie wyłączony. Po włączeniu gra raz, po zakończeniu analizy
-z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym sesji
-i są usuwane przy kolejnej analizie.
+z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym, usuwanym
+zaraz po odczytaniu wyników; wideo i JSON zostają w pamięci sesji.
 
 Motyw w `.streamlit/config.toml`, bez własnego CSS. Kontrast (WCAG, obliczony z luminancji):
 
