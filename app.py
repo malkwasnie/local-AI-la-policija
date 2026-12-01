@@ -1,9 +1,15 @@
 """Interfejs Streamlit: analiza nagrania MP4 pod kątem pojazdów uprzywilejowanych."""
+import inspect
 import io
+import json
 import os
+import re
 import tempfile
+import threading
 import traceback
+import unicodedata
 import wave
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -21,17 +27,93 @@ DEVICES = ["AUTO", "CPU", "GPU", "NPU"]
 ALARM_COLOR = "#FF6B6B"
 ACCENT_COLOR = "#4DB3FF"
 NEUTRAL_COLOR = "#B8C2CF"
+ROOT = Path(__file__).resolve().parent
+# Domyślny model pojazdów (klucz z VEHICLE_MODELS); do zmiany po pomiarze.
+DOMYSLNY_MODEL_POJAZDOW = "Szymon 4070 (nowy)"
+
+# Modele pojazdów: etykieta -> silnik, tryb, katalog modelu (None = bez własnego pliku).
+VEHICLE_MODELS = {
+    "Szymon 4070 (nowy)": {"engine": "pipeline", "tryb": "pojazdy",
+                           "path": "models/pojazdy-szymon-n640-20261201_openvino_model"},
+    "Legion": {"engine": "pipeline", "tryb": "pojazdy",
+               "path": "models/pojazdy-legion-n640-20261201_openvino_model"},
+    "YOLO26n 512, 4 klasy (silnik Kuby)": {"engine": "intel_pipeline", "tryb": "intel",
+                                           "path": "models/yolo26n-512px-40ep_openvino_model"},
+    "COCO yolo11n (dawny tryb)": {"engine": "pipeline", "tryb": "coco", "path": None},
+}
+LIGHTBAR_MODELS = {
+    "Legion": "models/lightbar-legion-n640-20261201_openvino_model",
+    "Szymon 4070 (nowy)": "models/lightbar-szymon-n640-20261201_openvino_model",
+    "Brak": "brak",
+}
+_ENV_LOCK = threading.Lock()
+
+
+def _exists(rel) -> bool:
+    return rel is None or rel == "brak" or (ROOT / rel).exists()
+
+
+def _label(name: str, rel) -> str:
+    return name if _exists(rel) else f"{name} (brak pliku)"
 
 
 @st.cache_resource
-def _load_engine():
-    """Zwraca (nazwa, process_video). Silnik wybiera POJAZDY_SILNIK: intel (domyślnie) albo pipeline."""
-    name = os.environ.get("POJAZDY_SILNIK", "intel").strip().lower()
+def _default_device() -> str:
+    """NPU, jeśli OpenVINO go widzi, inaczej CPU. Sprawdzane raz na proces."""
+    try:
+        import openvino
+        if "NPU" in openvino.Core().available_devices:
+            return "NPU"
+    except Exception:
+        pass
+    return "CPU"
+
+
+@st.cache_resource
+def _load_engine(name: str = "intel_pipeline"):
+    """Zwraca (nazwa, process_video) dla silnika `pipeline` albo `intel_pipeline`."""
     if name == "pipeline":
         from pipeline import process_video
         return "pipeline", process_video
     from intel_pipeline import process_video
     return "intel_pipeline", process_video
+
+
+def _slug(text: str) -> str:
+    text = text.replace("ł", "l").replace("Ł", "L")
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower() or "x"
+
+
+def _call_engine(process_video, args: tuple, opts: dict):
+    """Woła silnik z opcjami modeli. Gdy silnik ich nie przyjmuje, ustawia zmienne
+    środowiskowe na czas wywołania. Zwraca (wynik, ostrzeżenie albo None)."""
+    params = inspect.signature(process_video).parameters
+    accepts_kwargs = any(p.kind is p.VAR_KEYWORD for p in params.values())
+    if not opts:
+        return process_video(*args), None
+    if accepts_kwargs or all(k in params for k in opts):
+        return process_video(*args, **opts), None
+    env = {
+        "VEHICLE_MODEL": opts["vehicle_model"], "LIGHTBAR_MODEL": opts["lightbar_model"],
+        "POJAZDY_TRYB": opts["tryb"], "VEHICLE_CONF": str(opts["vehicle_conf"]),
+        "LIGHTBAR_CONF": str(opts["lightbar_conf"]),
+        "POJAZDY_ALARM_Z_BELKI": "1" if opts["alarm_z_belki"] else "0",
+    }
+    supported = {k: v for k, v in opts.items() if k in params}
+    with _ENV_LOCK:
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            result = process_video(*args, **supported)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    return result, ("Silnik nie przyjmuje argumentów modeli i progów, więc przekazano je zmiennymi "
+                    "środowiskowymi. Progi mogą nie zadziałać bez nowszego silnika.")
 
 
 @st.cache_data
@@ -60,7 +142,7 @@ def _has_lightbar(rec: dict) -> bool:
     return any("lightbar_box_2d" in v for v in rec.get("vehicles", []))
 
 
-def _run_analysis(source: str, device: str, upload) -> None:
+def _run_analysis(source: str, device: str, upload, cfg: dict) -> None:
     """Uruchamia silnik i zapisuje wynik w session_state. Błędy pokazuje jako st.error."""
     for key in ("result", "alarm_pending"):
         st.session_state.pop(key, None)
@@ -83,14 +165,18 @@ def _run_analysis(source: str, device: str, upload) -> None:
         out_json = str(workdir / "wynik.json")
         progress = st.progress(0.0, text="Uruchamianie modelu")
         try:
-            engine_name, process_video = _load_engine()
-            records, fps = process_video(
-                source,
-                out_video,
-                out_json,
-                device,
-                lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
-                                            text=f"Analiza: {int(float(p) * 100)}%"),
+            engine_name, process_video = _load_engine(cfg["engine"])
+            opts = {}
+            if engine_name == "pipeline":
+                opts = {"vehicle_model": cfg["vehicle_path"], "lightbar_model": cfg["lightbar_path"],
+                        "vehicle_conf": cfg["vehicle_conf"], "lightbar_conf": cfg["lightbar_conf"],
+                        "tryb": cfg["tryb"], "alarm_z_belki": cfg["alarm_z_belki"]}
+            (records, fps), warning = _call_engine(
+                process_video,
+                (source, out_video, out_json, device,
+                 lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
+                                             text=f"Analiza: {int(float(p) * 100)}%")),
+                opts,
             )
             video_bytes = Path(out_video).read_bytes()
             json_bytes = Path(out_json).read_bytes()
@@ -102,7 +188,30 @@ def _run_analysis(source: str, device: str, upload) -> None:
                 st.code(traceback.format_exc())
             return
         progress.empty()
+    source_name = Path(source).name if upload is None else upload.name
+    alarm_idx = [i for i, r in enumerate(records) if r.get("emergency_active")]
+    settings = {
+        "film": source_name,
+        "model_pojazdow": cfg["vehicle_label"], "model_pojazdow_sciezka": cfg["vehicle_path"],
+        "model_belki": cfg["lightbar_label"], "model_belki_sciezka": cfg["lightbar_path"],
+        "prog_pojazdow": cfg["vehicle_conf"], "prog_belki": cfg["lightbar_conf"],
+        "alarm_z_belki": cfg["alarm_z_belki"],
+        "urzadzenie": device, "silnik": engine_name, "tryb": cfg["tryb"],
+        "fps": round(float(fps), 2), "klatki": len(records),
+        "klatki_z_alarmem": len(alarm_idx),
+        "pierwsza_klatka_alarmu": alarm_idx[0] if alarm_idx else None,
+        "klatki_z_belka": sum(1 for r in records if _has_lightbar(r)),
+        "data": datetime.now().isoformat(timespec="seconds"),
+    }
+    stem = "__".join([_slug(Path(source_name).stem), _slug(cfg["vehicle_label"]),
+                      _slug(cfg["lightbar_label"]), _slug(device),
+                      f"p{cfg['vehicle_conf']:.2f}".replace(".", "")])
+    st.session_state.setdefault("history", []).append(settings)
     st.session_state["result"] = {
+        "warning": warning,
+        "settings": settings,
+        "stem": stem,
+        "settings_json": json.dumps(settings, ensure_ascii=False, indent=2).encode(),
         "records": records,
         "fps": float(fps),
         "video": video_bytes,
@@ -110,7 +219,7 @@ def _run_analysis(source: str, device: str, upload) -> None:
         "video_fps": video_fps,
         "engine": engine_name,
         "device": device,
-        "source_name": Path(source).name if upload is None else upload.name,
+        "source_name": source_name,
     }
     st.session_state["alarm_pending"] = True
 
@@ -118,12 +227,56 @@ def _run_analysis(source: str, device: str, upload) -> None:
 # --- Panel boczny ---
 with st.sidebar:
     st.header("Ustawienia")
+    v_names = list(VEHICLE_MODELS)
+    v_name = st.selectbox(
+        "Model pojazdów", v_names,
+        index=v_names.index(DOMYSLNY_MODEL_POJAZDOW),
+        format_func=lambda n: _label(n, VEHICLE_MODELS[n]["path"]),
+        help="Model wykrywający pojazdy. Wariant Kuby ma własny silnik i wykrywa belkę tym samym modelem.",
+    )
+    vm = VEHICLE_MODELS[v_name]
+    kuba = vm["engine"] == "intel_pipeline"
+    coco = vm["tryb"] == "coco"
+    l_names = list(LIGHTBAR_MODELS)
+    l_name = st.selectbox(
+        "Model belki", l_names,
+        format_func=lambda n: _label(n, LIGHTBAR_MODELS[n]),
+        disabled=kuba or coco,
+        help="Wyłączone: silnik Kuby wykrywa belkę tym samym modelem co pojazdy, "
+             "a tryb COCO nie używa modelu belki." if (kuba or coco) else
+             "Osobny model wykrywający belkę świetlną. „Brak” wyłącza ten etap.",
+    )
+    default_dev = _default_device()
     device = st.selectbox(
         "Urządzenie inferencji",
         DEVICES,
-        index=1,
-        help="CPU działa wszędzie. GPU i NPU wymagają sprzętu Intela ze sterownikami OpenVINO.",
+        index=DEVICES.index(default_dev),
+        help="CPU działa wszędzie. GPU i NPU wymagają sprzętu Intela ze sterownikami OpenVINO. "
+             f"Domyślnie: {default_dev} (zależnie od urządzeń widzianych przez OpenVINO).",
     )
+    v_conf = st.slider("Próg pewności pojazdów", 0.05, 0.95, 0.30, 0.05,
+                       disabled=kuba, help="Wyłączone: silnik Kuby ma próg wpisany na stałe."
+                       if kuba else None)
+    l_conf = st.slider("Próg belki", 0.05, 0.95, 0.25, 0.05,
+                       disabled=kuba or coco or l_name == "Brak",
+                       help="Wyłączone: silnik Kuby ma próg wpisany na stałe, a tryb COCO i wybór "
+                            "„Brak” nie używają modelu belki." if (kuba or coco or l_name == "Brak") else None)
+    alarm_belka = st.toggle(
+        "Alarm z detekcji belki (bez potwierdzenia migania)", value=True,
+        disabled=kuba, help="Wyłączone: silnik Kuby ma własną regułę alarmu." if kuba else
+        "Włączone: sama wykryta belka daje alarm. Wyłączone: alarm wymaga potwierdzenia migania.")
+    l_path = None if (kuba or coco) else LIGHTBAR_MODELS[l_name]
+    missing = [n for n, rel in (("modelu pojazdów", vm["path"]), ("modelu belki", l_path))
+               if not _exists(rel)]
+    cfg = {
+        "engine": vm["engine"], "tryb": vm["tryb"],
+        "vehicle_label": v_name, "vehicle_path": vm["path"],
+        "lightbar_label": "z-modelu-pojazdow" if kuba else ("brak" if coco else l_name),
+        "lightbar_path": l_path,
+        "vehicle_conf": v_conf, "lightbar_conf": l_conf, "alarm_z_belki": None if kuba else alarm_belka,
+    }
+    if missing:
+        st.warning("Brak pliku " + " i ".join(missing) + " w katalogu models/. Uruchomienie zablokowane.")
     st.divider()
     st.caption("Obciążenie od poprzedniego odświeżenia strony")
     cpu_col, ram_col = st.columns(2)
@@ -139,10 +292,52 @@ st.write(
 )
 
 # --- Wybór pliku ---
-source_mode = st.radio("Źródło nagrania", ["Wgraj plik", "Ścieżka lokalna"], horizontal=True)
+FILMS_DIR = Path(os.environ.get("POJAZDY_FILMY_DIR", "/srv/filmy/filmy_flat")).expanduser()
+
+
+def _natural_key(path: Path):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", path.name)]
+
+
+@st.cache_data(ttl=30)
+def _list_films(directory: str) -> list[str]:
+    d = Path(directory)
+    if not d.is_dir():
+        return []
+    return [p.name for p in sorted(d.glob("*.mp4"), key=_natural_key)]
+
+
+@st.cache_data
+def _thumbnail(path: str) -> bytes | None:
+    cap = cv2.VideoCapture(path)
+    try:
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    if not ok:
+        return None
+    h, w = frame.shape[:2]
+    frame = cv2.resize(frame, (320, max(1, int(h * 320 / w))))
+    ok, buf = cv2.imencode(".jpg", frame)
+    return buf.tobytes() if ok else None
+
+
+films = _list_films(str(FILMS_DIR))
+modes = ["Film testowy", "Wgraj plik", "Ścieżka lokalna"]
+source_mode = st.radio("Źródło nagrania", modes, horizontal=True)
 upload = None
 local_path = ""
-if source_mode == "Wgraj plik":
+if source_mode == "Film testowy":
+    if films:
+        film = st.selectbox("Film testowy", films, help=f"Pliki *.mp4 z katalogu {FILMS_DIR}.")
+        local_path = str(FILMS_DIR / film)
+        thumb = _thumbnail(local_path)
+        if thumb:
+            st.image(thumb, caption=f"Pierwsza klatka: {film}", width=320)
+    else:
+        st.info(f"Brak filmów testowych: katalog {FILMS_DIR} nie istnieje albo nie ma plików MP4. "
+                "Katalog zmienisz zmienną POJAZDY_FILMY_DIR. Wybierz inne źródło.")
+elif source_mode == "Wgraj plik":
     upload = st.file_uploader(
         "Plik MP4",
         type=["mp4"],
@@ -156,22 +351,42 @@ else:
 
 sound_enabled = st.toggle("Sygnał dźwiękowy po zakończeniu analizy z alarmem", value=False)
 
-can_run = upload is not None or bool(local_path)
+can_run = (upload is not None or bool(local_path)) and not missing
 if st.button("Uruchom analizę", type="primary", width="stretch", disabled=not can_run):
-    _run_analysis(local_path, device, upload)
+    _run_analysis(local_path, device, upload, cfg)
 
 result = st.session_state.get("result")
+
+
+def _history_table() -> None:
+    history = st.session_state.get("history", [])
+    if not history:
+        return
+    st.subheader("Porównanie przebiegów")
+    df = pd.DataFrame(history).rename(columns={
+        "film": "Film", "model_pojazdow": "Model pojazdów", "model_belki": "Model belki",
+        "prog_pojazdow": "Próg pojazdów", "prog_belki": "Próg belki", "alarm_z_belki": "Alarm z belki", "urzadzenie": "Urządzenie",
+        "fps": "FPS", "klatki": "Klatki", "klatki_z_alarmem": "Klatki z alarmem",
+        "pierwsza_klatka_alarmu": "Pierwszy alarm (klatka)", "klatki_z_belka": "Klatki z belką",
+    })
+    cols = ["Film", "Model pojazdów", "Model belki", "Próg pojazdów", "Próg belki", "Alarm z belki", "Urządzenie",
+            "FPS", "Klatki z alarmem", "Klatki", "Pierwszy alarm (klatka)", "Klatki z belką"]
+    st.dataframe(df[cols], hide_index=True, width="stretch")
+    if st.button("Wyczyść porównanie"):
+        st.session_state["history"] = []
+        st.rerun()
 
 # --- Stan pusty ---
 if result is None:
     st.subheader("Jak zacząć")
     st.markdown(
-        "1. Wgraj plik MP4 albo podaj ścieżkę do pliku na tym komputerze.\n"
+        "1. Wybierz film testowy z listy, wgraj plik MP4 albo podaj ścieżkę do pliku na tym komputerze.\n"
         "2. Wybierz urządzenie w panelu bocznym (CPU działa zawsze).\n"
         "3. Kliknij „Uruchom analizę”. Czas zależy od długości nagrania i urządzenia.\n\n"
         "Wgrywany plik może mieć najwyżej 200 MB (domyślny limit Streamlit). "
         "Dłuższe nagrania podaj jako ścieżkę lokalną. Nagranie nie opuszcza komputera."
     )
+    _history_table()
     st.stop()
 
 # --- Wynik ---
@@ -199,9 +414,14 @@ if active:
 else:
     st.success(f"Brak alarmu: w {total} klatkach nie wykryto pojazdu uprzywilejowanego z włączonymi światłami.")
 st.session_state["alarm_pending"] = False
+if result.get("warning"):
+    st.warning(result["warning"])
 
 backend = records[0].get("backend")
-details = f"Plik: {result['source_name']}. Silnik: {result['engine']}. Urządzenie: {result['device']}."
+st_ = result["settings"]
+details = (f"Plik: {result['source_name']}. Silnik: {result['engine']}. Urządzenie: {result['device']}. "
+           f"Model pojazdów: {st_['model_pojazdow']} (próg {st_['prog_pojazdow']:.2f}). "
+           f"Model belki: {st_['model_belki']} (próg {st_['prog_belki']:.2f}).")
 if backend:
     details += f" Backend: {backend}."
 st.caption(details)
@@ -219,7 +439,7 @@ with col_vid:
     st.subheader("Wideo z ramkami")
     st.video(result["video"])
     st.download_button("Pobierz wideo (MP4)", result["video"],
-                       file_name="wynik.mp4", mime="video/mp4", width="stretch")
+                       file_name=f"{result['stem']}.mp4", mime="video/mp4", width="stretch")
 
 with col_json:
     st.subheader("Wynik dla wybranej klatki")
@@ -238,7 +458,9 @@ with col_json:
     st.json({"emergency_active": cur.get("emergency_active", False),
              "vehicles": cur.get("vehicles", [])})
     st.download_button("Pobierz JSON dla wszystkich klatek", result["json"],
-                       file_name="wynik.json", mime="application/json", width="stretch")
+                       file_name=f"{result['stem']}.json", mime="application/json", width="stretch")
+    st.download_button("Pobierz przebieg.json (ustawienia i podsumowanie)", result["settings_json"],
+                       file_name="przebieg.json", mime="application/json", width="stretch")
 
 # --- Wykresy ---
 st.subheader("Przebieg po klatkach")
@@ -266,3 +488,5 @@ with c2:
         st.caption("Pewność detekcji w kolejnych klatkach (silnik nie zwraca energii błysków).")
     df_conf = pd.DataFrame({"Klatka": frames, **cols}).set_index("Klatka")
     st.line_chart(df_conf, color=colors, height=200)
+
+_history_table()

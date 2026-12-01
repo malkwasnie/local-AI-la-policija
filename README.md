@@ -228,17 +228,56 @@ uv sync
 uv run streamlit run app.py
 ```
 
-Silnik wybiera zmienna `POJAZDY_SILNIK`:
+Silnik wybiera model pojazdów z panelu bocznego (zmienna `POJAZDY_SILNIK` nie jest już czytana):
 
-| Wartość | Import | Uwagi |
-|---|---|---|
-| brak albo `intel` | `intel_pipeline.process_video` | domyślny; model OpenVINO z `models/` |
-| `pipeline` | `pipeline.process_video` | silnik z `pipeline.py` |
+| Model pojazdów | Silnik | Tryb | Katalog modelu |
+|---|---|---|---|
+| Szymon 4070 (nowy), domyślny | `pipeline` | `pojazdy` | `models/pojazdy-szymon-n640-20261201_openvino_model` |
+| Legion | `pipeline` | `pojazdy` | `models/pojazdy-legion-n640-20261201_openvino_model` |
+| YOLO26n 512, 4 klasy (silnik Kuby) | `intel_pipeline` | n/d | `models/yolo26n-512px-40ep_openvino_model` |
+| COCO yolo11n (dawny tryb) | `pipeline` | `coco` | brak |
 
-UI woła `process_video(wejscie, wyjscie_mp4, wyjscie_json, urzadzenie, callback)` i nic poza tym.
+Model belki: Legion (domyślny, `models/lightbar-legion-n640-20261201_openvino_model`),
+Szymon 4070 (nowy, `models/lightbar-szymon-n640-20261201_openvino_model`) albo Brak (`"brak"`).
+Domyślny model pojazdów to stała `DOMYSLNY_MODEL_POJAZDOW` na górze `app.py`.
+Opcje bez katalogu na dysku mają w liście dopisek „(brak pliku)”, a uruchomienie jest zablokowane
+z komunikatem. Przy silniku Kuby selectbox belki, oba progi i przełącznik alarmu są wyłączone
+(belka z tego samego modelu, progi w kodzie silnika); w trybie COCO wyłączony jest model belki.
+
+Pozostałe ustawienia: urządzenie AUTO/CPU/GPU/NPU (domyślnie NPU tylko gdy
+`openvino.Core().available_devices` go zawiera, inaczej CPU; sprawdzane raz), próg pewności
+pojazdów (0,30), próg belki (0,25), krok 0,05, przełącznik „Alarm z detekcji belki (bez
+potwierdzenia migania)” (domyślnie włączony).
+
+Źródło nagrania: „Film testowy” (domyślne; pliki `*.mp4` z katalogu `POJAZDY_FILMY_DIR`,
+domyślnie `/srv/filmy/filmy_flat`, sortowanie naturalne, miniatura pierwszej klatki; gdy katalogu
+nie ma, UI pokazuje komunikat), „Wgraj plik”, „Ścieżka lokalna”.
+
+Wywołanie `pipeline`: `process_video(src, mp4, json, device, callback, vehicle_model=...,
+lightbar_model=..., vehicle_conf=..., lightbar_conf=..., tryb=..., alarm_z_belki=...)`.
+Gdy `inspect.signature` pokazuje, że silnik tych argumentów nie ma, UI ustawia na czas wywołania
+(pod `threading.Lock`) zmienne `VEHICLE_MODEL`, `LIGHTBAR_MODEL`, `POJAZDY_TRYB`, `VEHICLE_CONF`,
+`LIGHTBAR_CONF`, `POJAZDY_ALARM_Z_BELKI` (1/0) i pokazuje ostrzeżenie, że progi mogą nie zadziałać.
+`intel_pipeline` dostaje tylko 5 argumentów kontraktu:
+`process_video(wejscie, wyjscie_mp4, wyjscie_json, urzadzenie, callback)`.
 Klucze rekordu inne niż `emergency_active` i `vehicles` czyta przez `.get()`:
 `strobe_energy` (wykres energii błysków) i `backend` (podpis pod alarmem). Gdy ich nie ma,
-UI ich nie pokazuje.
+UI ich nie pokazuje. Plik JSON dla jury ma tylko `emergency_active` i `vehicles`.
+
+Zapamiętanie ustawień przebiegu:
+
+- pobierane pliki nazywają się `<film>__<model-pojazdow>__<model-belki>__<urzadzenie>__p<prog>`
+  (`.mp4`, `.json`), np. `15s__legion__legion__cpu__p030.mp4`;
+- `przebieg.json` zawiera modele ze ścieżkami, progi, przełącznik alarmu z belki, urządzenie, silnik,
+  tryb, FPS, liczbę klatek, klatek z alarmem i z belką, pierwszą klatkę alarmu i datę;
+- tabela „Porównanie przebiegów” (sesja Streamlit) dostaje wiersz po każdym przebiegu; przycisk
+  „Wyczyść porównanie” ją zeruje.
+
+![Wybór modeli i porównanie przebiegów, 1440 px](docs/ui/wybor-modeli-1440.png)
+
+Zrzut: `15s.mp4`, Legion/Legion, CPU, progi pojazdów 0,3 i 0,5. Silnik na tej gałęzi nie przyjmuje
+jeszcze argumentów modeli i progów, więc oba przebiegi dały 254 z 269 klatek z alarmem (progi nie
+zadziałały), FPS 4,25 i 5,82.
 
 Co pokazuje po analizie:
 
@@ -248,8 +287,7 @@ Co pokazuje po analizie:
 - wideo z ramkami i suwak klatki z JSON tej klatki (wynik trzymany w `st.session_state`,
   suwak nie czyta MP4 ponownie),
 - wykres alarmu po klatkach i wykres pewności (oraz energii błysków, jeśli silnik ją zwraca),
-- w panelu bocznym: wybór urządzenia (AUTO, CPU, GPU, NPU; domyślnie CPU) i obciążenie CPU/RAM
-  z `psutil` z chwili odświeżenia strony.
+- w panelu bocznym: obciążenie CPU/RAM z `psutil` z chwili odświeżenia strony (ustawienia modeli, progów i urządzenia opisane wyżej).
 
 Sygnał dźwiękowy jest domyślnie wyłączony. Po włączeniu gra raz, po zakończeniu analizy
 z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym, usuwanym
