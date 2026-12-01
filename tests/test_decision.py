@@ -264,3 +264,15 @@ def test_wygladzanie_ramki_belki(monkeypatch):
         d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)},
                lightbar_fn=lambda b, k=i: {t: [(boxes[k], 0, 0.9)] for t in b})
     assert d.lb_mem[1][0] == [245.0, 105.0, 365.0, 135.0]
+
+
+def test_ramka_z_migania_za_wysoka_odrzucona(monkeypatch):
+    """Ramka z migania wyzsza niz LIGHTBAR_FLASH_MAX_H wysokosci pojazdu (odblask) nie trafia do pola."""
+    monkeypatch.setattr(decision, "LIGHTBAR_FLASH_BOX", True)
+    monkeypatch.setattr(decision, "LIGHTBAR_FLASH_MAX_H", 0.05)  # migajace pole ma 20 px z 200
+    d = Decider(FPS, W, H, strict=True)
+    got = []
+    for i in range(40):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)})
+        got += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
+    assert got and all(b is None for b in got)
