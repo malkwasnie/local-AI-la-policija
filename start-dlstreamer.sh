@@ -3,7 +3,7 @@ set -eo pipefail
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-  printf '%s\n' 'Użycie: bash start-dlstreamer.sh [--native|--docker|--sudo-docker] [MP4] [model.xml] [wynik.jsonl] [CPU|GPU|NPU]'
+  printf '%s\n' 'Użycie: bash start-dlstreamer.sh [--native|--docker|--sudo-docker] [MP4] [model.xml] [wynik.jsonl] [AUTO|CPU|GPU|NPU]'
   exit 0
 fi
 mode=auto
