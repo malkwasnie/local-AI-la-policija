@@ -77,7 +77,7 @@ def _iou(a,b):
     return overlap/max(1,area(a)+area(b)-overlap)
 
 
-def _annotate(frame, boxes, tracks, t):
+def _annotate(frame, boxes, tracks, t, hsv_sensitivity=.5):
     cars = sorted((b for b in boxes if b[0] in range(3)), key=lambda b:-b[1])
     h,w = frame.shape[:2]
     predictions = {}
@@ -123,6 +123,9 @@ def _annotate(frame, boxes, tracks, t):
                 lamps[i] = score, box
     active = []
     drawings = []
+    strobe_energy = 0.0
+    min_saturation = round(140 - 100 * hsv_sensitivity)
+    min_pulse = 55 - 40 * hsv_sensitivity
     for i,(cls,score,box) in enumerate(cars):
         s = tracks[keys[i]]
         a,b,c,d = box
@@ -131,42 +134,50 @@ def _annotate(frame, boxes, tracks, t):
             _,(l,u,r,v) = lamp
             s["relative"] = [(l-a)/max(c-a,1),(u-b)/max(d-b,1),
                              (r-a)/max(c-a,1),(v-b)/max(d-b,1)]
+        lightbar = None
         if "relative" in s:
-            l,u,r,v = np.rint(np.array(s["relative"])*[c-a,d-b,c-a,d-b]+[a,b,a,b]).astype(int)
-            roi = frame[max(0,u):max(0,v),max(0,l):max(0,r)]
+            projected = np.array(s["relative"]) * [c-a,d-b,c-a,d-b] + [a,b,a,b]
+            l,u,r,v = projected.round().clip(0, [w,h,w,h]).astype(int).tolist()
+            roi = frame[u:v,l:r]
             if roi.size:
+                lightbar = [l,u,r,v]
                 hist = s["history"]
                 sample = roi[::max(1,(roi.shape[0]+31)//32),::max(1,(roi.shape[1]+63)//64)]
                 hue,sat,val = cv2.split(cv2.cvtColor(sample,cv2.COLOR_BGR2HSV))
                 beacon = (hue<=10) | (hue>=170) | ((hue>=95) & (hue<=135))
-                color = np.where(beacon,sat.astype(np.float32)*val/255,0)
-                hist.append((t,np.percentile(val,85),np.percentile(color,90)))
+                # Measure brightness only where HSV confirms red or blue.
+                colored = np.where(beacon & (sat >= min_saturation), val, 0)
+                brightness = float(np.percentile(colored, 95))
+                hist.append((t, brightness))
                 while hist and t-hist[0][0]>1.4:
                     hist.popleft()
-                for values in np.asarray(hist)[:,1:].T:
-                    lo,hi = np.percentile(values,[15,85])
-                    if hi-lo >= 35:
-                        states = values[ (values < lo+(hi-lo)*.3) | (values > hi-(hi-lo)*.3)] > (lo+hi)/2
-                        if np.count_nonzero(states[1:] & ~states[:-1]) >= 2:
-                            s["until"] = t+.25
-        on = t <= s["until"]
+                times, values = np.asarray(hist).T
+                low, high = np.percentile(values, [15, 85])
+                pulse = high - low
+                strobe_energy = max(strobe_energy, float(pulse / 255))
+                if pulse >= min_pulse and high >= 80:
+                    stable = (values <= low+.3*pulse) | (values >= high-.3*pulse)
+                    states = values[stable] > (low+high)/2
+                    rises = times[stable][1:][states[1:] & ~states[:-1]]
+                    if len(rises) >= 2:
+                        s["until"] = max(s["until"], float(rises[-1]) + .55)
+        on = lightbar is not None and t <= s["until"]
         if on:
-            vehicle = dict(confidence=score, box_2d=box)
-            if lamp:
-                vehicle["lightbar_box_2d"] = lamp[1]
-            active.append(vehicle)
-        drawings.append((cls,box,lamp,on,keys[i] not in used))
-    for cls,(a,b,c,d),lamp,on,predicted in drawings:
-        if lamp:
-            l,u,r,v = lamp[1]
-            cv2.rectangle(frame,(l,u),(r,v),(255,200,0),1)
+            active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
+        drawings.append((cls,box,lightbar,on,keys[i] not in used))
+    for cls,(a,b,c,d),lightbar,on,predicted in drawings:
+        if lightbar:
+            l,u,r,v = lightbar
+            cv2.rectangle(frame,(l,u),(r,v),(0,255,255),2)
+            cv2.putText(frame,"LIGHTBAR",(l,max(15,u-4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),2)
         cv2.rectangle(frame,(a,b),(c,d),(0,220,80),2)
         cv2.putText(frame,LABELS[cls]+(" ~" if predicted else "")+(" MIGA" if on else ""), (a,max(20,b-4)),
                     cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,80),2)
     for k in list(tracks):
         if t-tracks[k]["t"] > 1:
             del tracks[k]
-    return dict(emergency_active=bool(active), vehicles=active)
+    return dict(emergency_active=bool(active), vehicles=active, strobe_energy=strobe_energy)
 
 
 def process_video(
@@ -174,7 +185,9 @@ def process_video(
     output_mp4_path: str,
     output_json_path: str,
     device: str = "AUTO",
-    progress_callback=None
+    progress_callback=None,
+    *,
+    hsv_sensitivity: float = .5,
 ) -> tuple[list[dict], float]:
     source, video, metadata = map(lambda p: Path(p).resolve(),
                                   (input_mp4_path, output_mp4_path, output_json_path))
@@ -183,6 +196,8 @@ def process_video(
     device = device.upper().replace("IGPU","GPU")
     if device not in {"AUTO","CPU","GPU","NPU"}:
         raise ValueError("Obsługiwane urządzenia: AUTO, CPU, GPU, NPU")
+    if not 0 <= hsv_sensitivity <= 1:
+        raise ValueError("Czułość HSV musi być w zakresie od 0 do 1")
     start = time.monotonic()
     records, tracks = [], {}
     for target in (video, metadata):
@@ -217,7 +232,7 @@ def process_video(
                     boxes = det(frame) if len(records)%interval == 0 else []
                 else:
                     boxes = det
-                records.append(_annotate(frame,boxes,tracks,(len(records))/fps))
+                records.append(_annotate(frame,boxes,tracks,len(records)/fps,hsv_sensitivity))
                 rate = len(records)/max(time.monotonic()-start,.0001)
                 cv2.putText(frame,f"{rate:.1f} FPS",(10,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(0,255,255),2)
                 proc.stdin.write(frame.tobytes())
@@ -234,7 +249,11 @@ def process_video(
                 proc.kill()
                 proc.wait()
             proc.stdin.close()
-        jtmp.write_text(json.dumps(records,allow_nan=False))
+        jury_records = [
+            {"emergency_active": record["emergency_active"], "vehicles": record["vehicles"]}
+            for record in records
+        ]
+        jtmp.write_text(json.dumps(jury_records, allow_nan=False))
         (tmp/"output.mp4").replace(video)
         jtmp.replace(metadata)
     average = len(records)/(time.monotonic()-start)
