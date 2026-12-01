@@ -40,6 +40,13 @@ LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
 # Kolejnosc zrodel: lightbar-legion (klasy 0/1) -> miganie -> detektor zapasowy (klasa 2).
 LIGHTBAR_FLASH_BOX = bool(int(_env_f("LIGHTBAR_FLASH_BOX", 0)))
 LIGHTBAR_FLASH_MIN_PX = int(_env_f("LIGHTBAR_FLASH_MIN_PX", 4))  # min. bok ramki z migania
+# Alarm z detektora belki bez migania (tryb strict): track sluzby ma swiatla_wlaczone
+# z pewnoscia >= LIGHTBAR_ALARM_CONF w >= LIGHTBAR_ALARM_K z ostatnich LIGHTBAR_ALARM_M
+# wywolan detektora belki na tym tracku. LIGHTBAR_ALARM=0 wylacza (alarm tylko z migania).
+LIGHTBAR_ALARM = bool(int(_env_f("LIGHTBAR_ALARM", 0)))
+LIGHTBAR_ALARM_K = int(_env_f("LIGHTBAR_ALARM_K", 3))
+LIGHTBAR_ALARM_M = int(_env_f("LIGHTBAR_ALARM_M", 10))
+LIGHTBAR_ALARM_CONF = _env_f("LIGHTBAR_ALARM_CONF", 0.4)
 LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
 MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
@@ -320,6 +327,7 @@ class Decider:
         self.hyst = Hysteresis(off_frames=max(1, int(round(OFF_S * self.fps))))
         self.lb_mem: dict[int, tuple[list[float], int, float, int, list[float]]] = {}
         self.flash_mem: dict[int, tuple[list[int], int, list[float]]] = {}  # ramka z migania, klatka, pojazd
+        self.lb_hits: dict[int, deque] = {}  # ostatnie LIGHTBAR_ALARM_M wywolan belki: 1 = swiatla_wlaczone
         self.lb_on_last: dict[int, int] = {}  # ostatnia klatka z swiatla_wlaczone >= LIGHTBAR_GATE_CONF
         self.gate_frames = max(1, int(round(LIGHTBAR_GATE_S * self.fps)))
         self.votes: TypeVotes | None = TypeVotes() if use_service or strict else None
@@ -351,6 +359,8 @@ class Decider:
             hyst.states[new_tid] = hyst.states.pop(old_tid)
             if old_tid in lb_mem:
                 lb_mem[new_tid] = lb_mem.pop(old_tid)
+            if old_tid in self.lb_hits:
+                self.lb_hits[new_tid] = self.lb_hits.pop(old_tid)
             if old_tid in self.flash_mem:
                 self.flash_mem[new_tid] = self.flash_mem.pop(old_tid)
             if old_tid in lb_on_last:
@@ -366,6 +376,7 @@ class Decider:
             for tid, dets in (per_track or {}).items():
                 if tid in tracks and dets:
                     lb_assigned.update(assign_lightbars({tid: tracks[tid]}, dets))
+            checked = set(per_track or {}) & set(tracks)
         else:
             lb_assigned = {}
             if lb_dets is not None:
@@ -373,6 +384,12 @@ class Decider:
                 if self.strict and votes is not None:
                     allowed = {t: b for t, b in tracks.items() if votes.is_service(t)}
                 lb_assigned = assign_lightbars(allowed, lb_dets)
+                checked = set(allowed)
+            else:
+                checked = set()
+        for tid in checked:
+            hit = tid in lb_assigned and lb_assigned[tid][1] == 0 and lb_assigned[tid][2] >= LIGHTBAR_ALARM_CONF
+            self.lb_hits.setdefault(tid, deque(maxlen=LIGHTBAR_ALARM_M)).append(int(hit))
         for tid, (box, cls, conf) in lb_assigned.items():
             lb_mem[tid] = (box, cls, conf, n, tracks[tid])
             if cls == 0 and conf >= LIGHTBAR_GATE_CONF:
@@ -433,8 +450,15 @@ class Decider:
         active: dict[int, dict] = {}
         for tid, (box, lb_box, score, roi_box, _, lb_seen) in cands.items():
             lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
-            flashing = (score >= FLASH_ON and tid not in suppressed
-                        and service_gate(votes, tid, lb_recent, self.strict))
+            lb_alarm = (LIGHTBAR_ALARM and self.strict
+                        and sum(self.lb_hits.get(tid, ())) >= LIGHTBAR_ALARM_K)
+            if lb_alarm and score < FLASH_ON:
+                # Belka swiecaca wg detektora, miganie niewidoczne (np. LED naprzemiennie, slonce):
+                # ocena = srednia pewnosc ostatnich trafien belki, nie mniej niz prog migania.
+                mem = lb_mem.get(tid)
+                score = max(FLASH_ON, mem[2] if mem and mem[1] == 0 else FLASH_ON)
+            flashing = ((score >= FLASH_ON and tid not in suppressed) or lb_alarm) \
+                and service_gate(votes, tid, lb_recent, self.strict)
             is_active = hyst.update(tid, n, flashing)
             st = hyst.states[tid]
             st.last_box = _ibox(box)

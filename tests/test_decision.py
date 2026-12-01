@@ -229,3 +229,27 @@ def test_ramka_belki_z_migania(monkeypatch):
     det = [240.0, 105.0, 360.0, 115.0]
     withdet = boxes(True, lambda b: {t: [(det, 0, 0.9)] for t in b})
     assert all(b == [240, 105, 360, 115] for b in withdet if b is not None)
+
+
+def test_alarm_z_belki_bez_migania(monkeypatch):
+    """LIGHTBAR_ALARM=1 (strict): swiecaca belka w >= K z M ostatnich wywolan daje alarm
+    na tracku sluzby bez migania; belka wylaczona i track zwykly nie daja."""
+    still = np.full((H, W, 3), 40, np.uint8)
+    lb_box = [240.0, 105.0, 360.0, 135.0]
+
+    def alarms(flag, cls=0, typ=0, conf=0.9):
+        monkeypatch.setattr(decision, "LIGHTBAR_ALARM", flag)
+        d = Decider(FPS, W, H, strict=True)
+        out = 0
+        for i in range(40):
+            fn = (lambda b: {t: [(lb_box, cls, conf)] for t in b}) if i % 2 == 0 else (lambda b: None)
+            rec, _ = d.step(still, {1: BOX}, {1: 0.9}, None, {1: (typ, 0.9)}, lightbar_fn=fn)
+            out += rec["emergency_active"]
+        return out
+
+    assert alarms(False) == 0
+    on = alarms(True)
+    assert on > 0
+    assert alarms(True, cls=1) == 0
+    assert alarms(True, conf=0.3) == 0
+    assert alarms(True, typ=4) == 0
