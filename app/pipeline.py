@@ -30,6 +30,8 @@ from pathlib import Path
 
 import cv2
 
+from app import decision as decision_mod
+
 from app.decision import (  # noqa: F401  (stare nazwy eksportowane dla testow i wariantu DL Streamer)
     LB_FALLBACK,
     LIGHTBAR_TTL,
@@ -549,10 +551,11 @@ class FrameResult:
 
 
 def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: int, height: int,
-            use_service: bool = False, max_frames: int = 0) -> Iterator[FrameResult]:
+            use_service: bool = False, max_frames: int = 0,
+            lightbar_alarm: bool | None = None) -> Iterator[FrameResult]:
     """Petla klatka po klatce: odczyt -> detekcje -> Decider. Wspolna dla run() i process_video()."""
     decider = Decider(fps, width, height, use_service=use_service,
-                      strict=getattr(detect, "mode", None) == "pojazdy")
+                      strict=getattr(detect, "mode", None) == "pojazdy", lightbar_alarm=lightbar_alarm)
     lb_crops = getattr(detect, "lightbar_crops", None)
     times: deque = deque(maxlen=30)
     n = 0
@@ -775,6 +778,7 @@ def process_video(
     vehicle_conf: float | None = None,
     lightbar_conf: float | None = None,
     tryb: str | None = None,
+    alarm_z_belki: bool | None = None,
 ) -> tuple[list[dict], float]:
     """Analiza MP4 dla interfejsu (`app.py`) i `run_cli.py`.
 
@@ -790,6 +794,8 @@ def process_video(
     vehicle_model, lightbar_model: sciezki modeli (lightbar_model="brak" = bez detektora belki);
     vehicle_conf, lightbar_conf: progi; tryb: pojazdy albo coco. None = zmienne srodowiskowe
     i domyslne. Podanie modelu lub progu przy backend="auto" wybiera OpenVINO.
+    alarm_z_belki: alarm, gdy detektor belki widzi swiatla_wlaczone na tracku sluzby, takze bez
+    migania (tryb pojazdy); None = zmienna POJAZDY_ALARM_Z_BELKI (domyslnie wlaczone).
 
     Po zakonczeniu `process_video.last_run` (dict): backend, device, tryb, modele i progi
     faktycznie uzyte, liczba klatek i avg_fps (do wyswietlenia w UI; nie trafia do JSON jury).
@@ -836,7 +842,7 @@ def process_video(
         try:
             with open(jl, "w", encoding="utf-8") as jf:
                 for r in analyze(cap, detector, fps, W, H, use_service=getattr(detector, "use_service", False),
-                                 max_frames=max_frames):
+                                 max_frames=max_frames, lightbar_alarm=alarm_z_belki):
                     jf.write(json.dumps(r.record) + "\n")
                     frame_data = {**r.record, "strobe_energy": round(float(r.strobe_energy), 3)}
                     metadata.append(frame_data)
@@ -862,6 +868,8 @@ def process_video(
     elapsed = time.perf_counter() - t_start
     avg_fps = len(metadata) / elapsed if elapsed > 0 else 0.0
     process_video.last_run = run_info(detector, backend_label, device, len(metadata), avg_fps)
+    process_video.last_run["alarm_z_belki"] = (decision_mod.LIGHTBAR_ALARM if alarm_z_belki is None
+                                               else bool(alarm_z_belki))
     return metadata, avg_fps
 
 
@@ -877,7 +885,7 @@ def run_info(detector, backend: str, device: str, frames: int, avg_fps: float) -
         "vehicle_conf": getattr(detector, "vconf", VEHICLE_CONF),
         "lightbar_conf": getattr(detector, "lconf", LIGHTBAR_CONF),
         "lightbar_crop": LIGHTBAR_CROP, "lightbar_every": LIGHTBAR_EVERY,
-        "lightbar_alarm": decision.LIGHTBAR_ALARM, "lightbar_flash_box": decision.LIGHTBAR_FLASH_BOX,
+"lightbar_flash_box": decision.LIGHTBAR_FLASH_BOX,
         "flash_halves": flash.FLASH_HALVES,
         "frames": frames, "avg_fps": round(avg_fps, 2),
     }

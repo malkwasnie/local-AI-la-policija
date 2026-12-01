@@ -45,8 +45,9 @@ LIGHTBAR_FLASH_MIN_PX = int(_env_f("LIGHTBAR_FLASH_MIN_PX", 4))  # min. bok ramk
 LIGHTBAR_FLASH_MAX_H = _env_f("LIGHTBAR_FLASH_MAX_H", 0.2)
 # Alarm z detektora belki bez migania (tryb strict): track sluzby ma swiatla_wlaczone
 # z pewnoscia >= LIGHTBAR_ALARM_CONF w >= LIGHTBAR_ALARM_K z ostatnich LIGHTBAR_ALARM_M
-# wywolan detektora belki na tym tracku. LIGHTBAR_ALARM=0 wylacza (alarm tylko z migania).
-LIGHTBAR_ALARM = bool(int(_env_f("LIGHTBAR_ALARM", 0)))
+# wywolan detektora belki na tym tracku. Domyslnie wlaczone; POJAZDY_ALARM_Z_BELKI=0 (albo
+# LIGHTBAR_ALARM=0) wylacza: alarm tylko z migania, jak przed zmiana.
+LIGHTBAR_ALARM = bool(int(os.environ.get("POJAZDY_ALARM_Z_BELKI", os.environ.get("LIGHTBAR_ALARM", "1"))))
 LIGHTBAR_ALARM_K = int(_env_f("LIGHTBAR_ALARM_K", 3))
 LIGHTBAR_ALARM_M = int(_env_f("LIGHTBAR_ALARM_M", 10))
 LIGHTBAR_ALARM_CONF = _env_f("LIGHTBAR_ALARM_CONF", 0.4)
@@ -326,7 +327,8 @@ class Decider:
     pojazdow w tej klatce (przed tlumieniem i histereza), 0 gdy brak kandydatow.
     """
 
-    def __init__(self, fps: float, width: int, height: int, use_service: bool = False, strict: bool = False):
+    def __init__(self, fps: float, width: int, height: int, use_service: bool = False, strict: bool = False,
+                 lightbar_alarm: bool | None = None):
         self.fps = fps if fps and fps > 0 else 30.0
         self.width, self.height = int(width), int(height)
         self.flash = FlashDetector(fps=self.fps)
@@ -338,6 +340,8 @@ class Decider:
         self.gate_frames = max(1, int(round(LIGHTBAR_GATE_S * self.fps)))
         self.votes: TypeVotes | None = TypeVotes() if use_service or strict else None
         self.strict = strict
+        # Alarm ze swiecacej belki bez migania (tylko strict); None = LIGHTBAR_ALARM.
+        self.lightbar_alarm = LIGHTBAR_ALARM if lightbar_alarm is None else bool(lightbar_alarm)
         self.n = 0
         self.lightbar_without_alarm = False  # po step(): belka wl. na tracku bez alarmu
         self.strobe_energy = 0.0  # najwyzsza ocena migania z app.flash w ostatniej klatce (0..1)
@@ -464,7 +468,7 @@ class Decider:
         active: dict[int, dict] = {}
         for tid, (box, lb_box, score, roi_box, _, lb_seen) in cands.items():
             lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
-            lb_alarm = (LIGHTBAR_ALARM and self.strict
+            lb_alarm = (self.lightbar_alarm and self.strict
                         and sum(self.lb_hits.get(tid, ())) >= LIGHTBAR_ALARM_K)
             if lb_alarm and score < FLASH_ON:
                 # Belka swiecaca wg detektora, miganie niewidoczne (np. LED naprzemiennie, slonce):

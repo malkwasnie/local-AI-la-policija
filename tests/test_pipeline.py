@@ -491,3 +491,22 @@ def test_process_video_argumenty_modeli_i_progow(tmp_path, monkeypatch):
     pl.process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), "CPU", backend="openvino",
                      tryb="coco")
     assert isinstance(seen["det"], pl.CocoDetector) and loaded[0] == ("/m/coco", "coco")
+
+
+def test_process_video_alarm_z_belki_przelacznik(tmp_path, monkeypatch):
+    import app.pipeline as pl
+
+    seen = []
+    real = pl.Decider.__init__
+
+    def init(self, *a, **kw):
+        real(self, *a, **kw)
+        seen.append(self.lightbar_alarm)
+
+    monkeypatch.setattr(pl.Decider, "__init__", init)
+    src = _synthetic_mp4(tmp_path / "wej.mp4")
+    for flag in (False, True):
+        pl.process_video(src, str(tmp_path / "o.mp4"), str(tmp_path / "o.json"), detector=_fake_pojazdy(0),
+                         alarm_z_belki=flag)
+        assert pl.process_video.last_run["alarm_z_belki"] is flag
+    assert seen == [False, True]
