@@ -287,6 +287,27 @@ Filmy z `/Volumes/filmy/filmy_flat/` (ocena na oko, bez oznaczeń klatek):
 Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem, a `6s.mp4`
 562 ramki alarmowe zamiast 336.
 
+### Pomiar na laptopie z Intelem (1.12.2026, około 23:50)
+
+Intel Core Ultra 7 165U, OpenVINO 2026.5, pełny `process_video` z zapisem wideo H.264 i JSON,
+surowe filmy z `/srv/filmy/filmy_flat` (bez naniesionych ramek). FPS z zegara całego potoku.
+Plik JSON na wszystkich filmach ma tylko klucze `emergency_active` i `vehicles`.
+
+| Film | `pojazdy` NPU: FPS / alarm / pierwszy | `coco` NPU: FPS / alarm / pierwszy | `pojazdy` GPU FPS | `pojazdy` CPU FPS |
+|---|---|---|---|---|
+| 15s (269 kl.) | 24,2 / 254 / 15 | 16,9 / 245 / 24 | 13,1 | 10,6 |
+| 14s (193 kl.) | 22,2 / 174 / 19 | 13,8 / 175 / 18 | 11,0 | 10,3 |
+| 6s (279 kl.) | 25,2 / 161 / 66 | 16,0 / 176 / 65 | 13,6 | 10,8 |
+| 4s (183 kl.) | 20,0 / 68 / 91 | 13,9 / 102 / 53 | 10,8 | 10,5 |
+| 1 (490 kl.) | 19,9 / 0 / – | 15,4 / 0 / – | 11,5 | 9,9 |
+
+„Alarm” to liczba klatek z `emergency_active: true`, „pierwszy” to numer pierwszej takiej klatki.
+Klatki z `lightbar_box_2d` w trybie `pojazdy` na NPU: 15s 228, 14s 148, 6s 58, 4s 0.
+Sama inferencja dwóch modeli na NPU daje 42–66 FPS (`docs/jeden-czy-dwa-modele.md` w MIN-40),
+więc w pełnym potoku czas zajmują głównie śledzenie, detektor migania i kodowanie wideo.
+GPU (`xpu` w ultralytics) jest w pełnym potoku wolniejsze niż NPU; przyczyna niesprawdzona.
+Bez oznaczeń klatek nie wiadomo, ile z różnicy w alarmach na `6s` i `4s` to usunięte fałszywe alarmy.
+
 ### Stan
 
 | Element | Stan |
@@ -295,9 +316,9 @@ Przed regułami tłumienia (pierwsza wersja) `1.mp4` miał 127 klatek z alarmem,
 | Śledzenie ByteTrack, numer na wideo | działa |
 | Detektor migania, `lightbar_box_2d` | działa, progi dobrane na 5 filmach na oko |
 | Detektor belki (ONNX, PT, OpenVINO) | wpięty, wpływ na alarm na testowanych filmach zerowy |
-| OpenVINO na laptopie z Intelem (CPU, iGPU `xpu`, NPU) | niezweryfikowane |
+| OpenVINO na laptopie z Intelem (CPU, iGPU `xpu`, NPU) | działa; NPU 20–25 FPS całego potoku (tabela wyżej) |
 | Pomiar TTAL, F1, odsetka fałszywych alarmów na oznaczonych nagraniach | niezrobione, brak oznaczeń klatek |
-| Tryb `pojazdy` (śledzenie na `pojazdy-legion`, belka na wycinkach służb) | domyślny; uruchomiony na 5 filmach z naniesionymi ramkami (tabela wyżej); na Intelu niezweryfikowany |
+| Tryb `pojazdy` (śledzenie na `pojazdy-legion`, belka na wycinkach służb) | domyślny; uruchomiony na 5 surowych filmach na Intelu (NPU, GPU, CPU) |
 | Tryb `coco` (dawny silnik) | zapas za `POJAZDY_TRYB=coco`, uruchomiony na tych samych filmach |
 | `lightbar_box_2d` tylko z detekcji belki | działa; na `15s.mp4` pole jest w 167 z 254 klatek z alarmem |
 | Backend DL Streamer w trybie `pojazdy` | śledzi `pojazdy-legion`, belka na całej klatce (bez wycinków); testy na JSONL przechodzą, na sprzęcie niezweryfikowany |
