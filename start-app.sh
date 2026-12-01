@@ -3,6 +3,8 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$project_dir"
+export STREAMLIT_CONFIG_DIR="$project_dir/.streamlit"
+mkdir -p "$STREAMLIT_CONFIG_DIR"
 
 if [[ ! -x .venv/bin/python ]]; then
   python3 -m venv .venv

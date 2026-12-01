@@ -1,3 +1,5 @@
 dane/
 __pycache__/
 .venv/
+.streamlit/
+.cache/
