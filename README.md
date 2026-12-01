@@ -21,6 +21,8 @@ odtworzyć lub pobrać z tej samej strony.
 Model YOLO26n 512 px / 40 epok jest w `models/yolo26n-512px-40ep.pt`. Pipeline
 korzysta z eksportu OpenVINO obok niego. Standardowo używa OpenVINO. Ustaw
 `INTEL_PIPELINE_BACKEND=dlstreamer`, żeby wymusić Intel DL Streamer.
+Pozycje pojazdów pomiędzy kolejnymi detekcjami YOLO są śledzone metodą KLT
+(Lucas–Kanade), a nowe detekcje korygują położenie ramek.
 
 Gdy FFmpeg nie jest zainstalowany, dodaj go poleceniem `sudo apt install ffmpeg`.
 

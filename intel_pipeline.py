@@ -77,7 +77,60 @@ def _iou(a,b):
     return overlap/max(1,area(a)+area(b)-overlap)
 
 
-def _annotate(frame, boxes, tracks, t, hsv_sensitivity=.5):
+def _klt_features(gray, box):
+    h,w = gray.shape
+    x1,y1,x2,y2 = np.asarray(box).round().astype(int)
+    x1,x2 = np.clip([x1,x2],0,w)
+    y1,y2 = np.clip([y1,y2],0,h)
+    if x2-x1 < 3 or y2-y1 < 3:
+        return None
+    points = cv2.goodFeaturesToTrack(
+        gray[y1:y2,x1:x2], maxCorners=40, qualityLevel=.01,
+        minDistance=4, blockSize=5,
+    )
+    if points is not None:
+        points += np.array([[[x1,y1]]], dtype=np.float32)
+    return points
+
+
+def _klt_step(frame, tracks, state):
+    gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    previous = state.get("gray")
+    if previous is not None:
+        h,w = gray.shape
+        for track in tracks.values():
+            points = track.get("points")
+            if points is None or len(points) < 3:
+                track["flow_valid"] = False
+                track["points"] = _klt_features(gray,track["klt_box"])
+                continue
+            moved,status,_ = cv2.calcOpticalFlowPyrLK(
+                previous,gray,points,None,winSize=(21,21),maxLevel=3,
+                criteria=(cv2.TERM_CRITERIA_EPS|cv2.TERM_CRITERIA_COUNT,30,.01),
+            )
+            if moved is None or status is None:
+                track["flow_valid"] = False
+                track["points"] = _klt_features(gray,track["klt_box"])
+                continue
+            valid = status.reshape(-1).astype(bool)
+            new_points = moved.reshape(-1,2)
+            valid &= np.isfinite(new_points).all(axis=1)
+            old,new = points.reshape(-1,2)[valid],new_points[valid]
+            if len(new) < 3:
+                track["flow_valid"] = False
+                track["points"] = _klt_features(gray,track["klt_box"])
+                continue
+            dx,dy = np.median(new-old,axis=0)
+            box = np.asarray(track["klt_box"],dtype=float)+[dx,dy,dx,dy]
+            track["klt_box"] = box.clip([0,0,0,0],[w,h,w,h]).tolist()
+            track["points"] = new.reshape(-1,1,2).astype(np.float32)
+            track["flow_valid"] = True
+    state["gray"] = gray
+    return gray
+
+
+def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
+    gray = _klt_step(frame,tracks,klt_state)
     cars = sorted((b for b in boxes if b[0] in range(3)), key=lambda b:-b[1])
     h,w = frame.shape[:2]
     predictions = {}
@@ -86,9 +139,7 @@ def _annotate(frame, boxes, tracks, t, hsv_sensitivity=.5):
         if age > .30:
             del tracks[key]
             continue
-        dx,dy = track["velocity"]*age
-        projected = np.array(track["box"])+[dx,dy,dx,dy]
-        predictions[key] = projected.round().clip(0,[w,h,w,h]).astype(int).tolist()
+        predictions[key] = np.asarray(track["klt_box"]).round().clip(0,[w,h,w,h]).astype(int).tolist()
     keys = []
     used = set()
     for cls,score,box in cars:
@@ -97,17 +148,17 @@ def _annotate(frame, boxes, tracks, t, hsv_sensitivity=.5):
         overlap,k = max(matches,default=(0,0))
         if overlap < .2:
             k = max(tracks,default=0)+1
-            tracks[k] = dict(history=deque(),until=-1,velocity=np.zeros(2),hits=0)
+            tracks[k] = dict(history=deque(),until=-1,hits=0)
         track = tracks[k]
-        if track["hits"] and t > track["t"]:
-            delta = np.array(box)-track["box"]
-            v = (delta[:2]+delta[2:])/(2*(t-track["t"]))
-            track["velocity"] = v if track["hits"]==1 else .6*v+.4*track["velocity"]
         track.update(cls=cls,score=score,box=box,t=t,hits=track["hits"]+1)
+        track["klt_box"] = box
+        track["points"] = _klt_features(gray,box)
+        track["flow_valid"] = False
         used.add(k)
         keys.append(k)
     for k,box in predictions.items():
-        if k not in used and box[2]>box[0] and box[3]>box[1]:
+        if (k not in used and tracks[k].get("flow_valid")
+                and box[2]>box[0] and box[3]>box[1]):
             cars.append((tracks[k]["cls"],tracks[k]["score"],box))
             keys.append(k)
     lamps = {}
@@ -199,7 +250,7 @@ def process_video(
     if not 0 <= hsv_sensitivity <= 1:
         raise ValueError("Czułość HSV musi być w zakresie od 0 do 1")
     start = time.monotonic()
-    records, tracks = [], {}
+    records, tracks, klt_state = [], {}, {}
     for target in (video, metadata):
         target.parent.mkdir(parents=True,exist_ok=True)
     with ExitStack() as stack:
@@ -232,7 +283,7 @@ def process_video(
                     boxes = det(frame) if len(records)%interval == 0 else []
                 else:
                     boxes = det
-                records.append(_annotate(frame,boxes,tracks,len(records)/fps,hsv_sensitivity))
+                records.append(_annotate(frame,boxes,tracks,len(records)/fps,klt_state,hsv_sensitivity))
                 rate = len(records)/max(time.monotonic()-start,.0001)
                 cv2.putText(frame,f"{rate:.1f} FPS",(10,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(0,255,255),2)
                 proc.stdin.write(frame.tobytes())
