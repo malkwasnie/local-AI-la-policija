@@ -76,11 +76,40 @@ Obserwacje (oba przebiegi):
 
 ## Wyniki: Intel (CPU, GPU, NPU)
 
-Do uzupełnienia po uruchomieniu na laptopie z Intelem.
+Laptop zespołu: Intel Core Ultra 7 165U, 30 GB RAM, OpenVINO 2026.5, urządzenia `CPU`, `GPU`, `NPU`.
+Pomiar 1.12.2026 około 23:30, filmy z `/srv/filmy/filmy_flat` (bez adnotacji), do 300 klatek na film.
+Czas obejmuje tylko inferencję i pre/postprocessing; bez śledzenia, detektora migania i zapisu wideo.
+Surowe dane: `docs/jeden-czy-dwa-intel.csv`, `docs/jeden-czy-dwa-intel-para.csv`.
 
-| wideo | wariant | urządzenie | ms/kl. śr. | p50 | p95 | FPS | lightbar/kl. | kl. służby | kl. światła wl. |
-|---|---|---|---|---|---|---|---|---|---|
-| | | | | | | | | | |
+FPS (zakres z filmów `15s`, `6s`, `1`):
+
+| wariant | CPU | GPU | NPU | GPU:NPU (async) |
+|---|---|---|---|---|
+| jeden (YOLO26n 512) | 30,4–45,4 | 86,1–100,3 | 109,0–132,4 | – |
+| dwa-pelne (pojazdy + lightbar 640) | 9,5–11,2 | 39,1–41,7 | 42,1–45,3 | 40,0–43,2 |
+| dwa-wycinki (lightbar na wycinkach służb) | 9,0–15,6 | 37,6–62,2 | 42,8–65,5 | 25,4–51,0 |
+
+Wykrycia (NPU; dla `jeden` „światła” to klasa `lightbar` bez podziału na włączone/wyłączone):
+
+| film | wariant | klatki | kl. ze służbą | kl. ze światłami | lightbar/kl. |
+|---|---|---|---|---|---|
+| 15s (karetka na sygnale) | jeden | 259 | 259 | 257 | 0 |
+| 15s | dwa-pelne | 259 | 259 | 53 | 1,0 |
+| 15s | dwa-wycinki | 259 | 259 | 137 | 1,15 |
+| 6s | jeden | 269 | 269 | 174 | 0 |
+| 6s | dwa-pelne | 269 | 213 | 26 | 1,0 |
+| 6s | dwa-wycinki | 269 | 213 | 12 | 1,11 |
+| 1 (radiowóz bez sygnałów) | jeden | 300 | 299 | 59 | 0 |
+| 1 | dwa-pelne | 300 | 63 | 0 | 1,0 |
+| 1 | dwa-wycinki | 300 | 63 | 0 | 0,22 |
+
+Obserwacje:
+
+- Dwa modele działają na NPU z szybkością 42–66 FPS, czyli powyżej 30 klatek/s nagrania. Jeden model jest 2–3 razy szybszy (109–132 FPS).
+- Na `1.mp4` (radiowóz z wyłączonymi światłami) `lightbar-legion` ma 0 klatek ze światłami włączonymi. Model `jeden` znajduje belkę w 59 klatkach, ale nie odróżnia włączonej od wyłączonej, więc o alarmie decyduje wtedy tylko detektor migania.
+- Na `15s` `lightbar-legion` na całej klatce widzi włączone światła w 53 z 259 klatek, na wycinkach w 137. Wycinki poprawiają czułość belki, bo karetka zajmuje większą część wejścia 640 px.
+- Wycinki przyspieszają tylko klatki bez wielu służb (`1.mp4`: 65,5 FPS wobec 42,1). Przy jednej lub kilku służbach w kadrze (1,1–1,15 wywołania na klatkę) koszt jest taki jak przy drugim przejściu na całej klatce.
+- Para GPU:NPU w tej implementacji (`start_async` po kolei) nie przyspiesza względem samego NPU; dla wycinków jest wolniejsza (25–51 FPS). Do pipeline'u wybieramy jedno urządzenie, NPU albo GPU.
 
 ## Reguła decyzji
 
@@ -91,3 +120,5 @@ Zostają dwa modele (`pojazdy` + `lightbar`), chyba że model 7-klasowy (jeden d
 3. FPS wyższy niż wariant `dwa-wycinki` na tym samym urządzeniu.
 
 Obecny `yolo26n-512px-40ep` nie spełnia warunków 1 i 2 (AP50 lightbar 0,675, fałszywe służby 14%). Szybkość `jeden` (tabele wyżej) nie wystarcza do zmiany decyzji.
+
+**Decyzja (1.12.2026, po pomiarze na Intelu):** na prezentację zostają dwa modele, `pojazdy` na całej klatce i `lightbar` na wycinkach służb, na NPU. Koszt to 42–66 FPS zamiast 109–132 FPS przy jednym modelu; oba wyniki są powyżej 30 klatek/s nagrania. W zamian jest klasa `zwykly` (mniej fałszywych „służb”: 10% wobec 14%), rozróżnienie świateł włączonych i wyłączonych oraz `lightbar_box_2d` z detekcji. Model 7-klasowy nie powstał przed prezentacją.
