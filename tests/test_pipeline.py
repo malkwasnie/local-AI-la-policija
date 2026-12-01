@@ -376,3 +376,18 @@ def test_brak_modelu_pojazdy_czytelny_blad(tmp_path, monkeypatch):
     monkeypatch.delenv("VEHICLE_MODEL", raising=False)
     with pytest.raises(FileNotFoundError, match="pojazdy-legion-n640-20261201_openvino_model"):
         find_model("vehicle", root=tmp_path / "repo")
+
+
+def test_current_lightbars_swieze_i_przesuniete():
+    from app.pipeline import current_lightbars
+    mem = {
+        1: ([100, 50, 140, 60], 0, 0.8, 10, [90, 40, 200, 150]),   # swieza, wlaczona
+        2: ([300, 50, 340, 60], 1, 0.7, 9, [290, 40, 400, 150]),   # swieza, wylaczona
+        3: ([500, 50, 540, 60], 0, 0.9, 2, [490, 40, 600, 150]),   # stara
+        4: ([700, 50, 740, 60], 0, 0.9, 10, [690, 40, 800, 150]),  # brak tracku
+    }
+    tracks = {1: [95, 45, 205, 155], 2: [290, 40, 400, 150], 3: [490, 40, 600, 150]}
+    out = current_lightbars(mem, tracks, 10)
+    assert ([105, 55, 145, 65], 0, 0.8) in out
+    assert ([300, 50, 340, 60], 1, 0.7) in out
+    assert len(out) == 2

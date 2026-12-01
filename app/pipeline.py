@@ -25,7 +25,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -380,7 +380,23 @@ class PojazdyDetector:
 # ---------------------------------------------------------------- rysowanie
 
 
-def draw(frame, all_tracks, active, fps, emergency, label: str | None = None):
+LIGHTBAR_DRAW_AGE = 2  # detektor belki dziala co 2 klatki; ramki starsze nie sa rysowane
+
+
+def current_lightbars(lb_mem: dict, tracks: dict, n: int) -> list[tuple[list[int], int, float]]:
+    """Swieze wykrycia belki (obie klasy) przesuniete razem z pojazdem; tylko do rysowania."""
+    out = []
+    for tid, (mbox, cls, conf, seen, vbox_then) in lb_mem.items():
+        if tid not in tracks or n - seen > LIGHTBAR_DRAW_AGE:
+            continue
+        box = tracks[tid]
+        dx, dy = box[0] - vbox_then[0], box[1] - vbox_then[1]
+        out.append((_ibox([mbox[0] + dx, mbox[1] + dy, mbox[2] + dx, mbox[3] + dy]), cls, conf))
+    return out
+
+
+def draw(frame, all_tracks, active, fps, emergency, label: str | None = None,
+         lightbars: list | None = None):
     for tid, box in all_tracks.items():
         if tid in active:
             continue
@@ -395,6 +411,12 @@ def draw(frame, all_tracks, active, fps, emergency, label: str | None = None):
         if v.get("lightbar_box_2d") is not None:
             lx1, ly1, lx2, ly2 = _ibox(v["lightbar_box_2d"])
             cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), (0, 255, 255), 2)
+    # Wszystkie swieze wykrycia belki: wlaczone zolta cienka ramka, wylaczone szara.
+    for (lx1, ly1, lx2, ly2), cls, conf in lightbars or []:
+        color = (0, 255, 255) if cls == 0 else (170, 170, 170)
+        cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), color, 1)
+        txt = f"belka {'wl' if cls == 0 else 'wyl'} {conf:.2f}"
+        cv2.putText(frame, txt, (lx1, ly2 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     h = frame.shape[0]
     scale = max(0.6, h / 1080 * 1.2)
     head = f"FPS {fps:5.1f}" + (f"  {label}" if label else "")
@@ -417,6 +439,7 @@ class FrameResult:
     strobe_energy: float  # najwyzsza ocena migania w klatce (0..1)
     latency_ms: float  # odczyt + detekcja + decyzja tej klatki
     fps: float  # srednia kroczaca z 30 ostatnich klatek
+    lightbars: list = field(default_factory=list)  # swieze wykrycia belki do rysowania
 
 
 def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: int, height: int,
@@ -438,7 +461,8 @@ def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: 
         dt = time.perf_counter() - t0
         times.append(dt)
         yield FrameResult(n, frame, tracks, rec, active, decider.strobe_energy, dt * 1000.0,
-                          len(times) / sum(times) if sum(times) > 0 else 0.0)
+                          len(times) / sum(times) if sum(times) > 0 else 0.0,
+                          current_lightbars(decider.lb_mem, tracks, n))
         n += 1
 
 
@@ -471,7 +495,7 @@ def run(args) -> dict:
         if jf:
             jf.write(json.dumps(r.record) + "\n")
         if writer:
-            draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"])
+            draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"], lightbars=r.lightbars)
             writer.write(r.frame)
         n += 1
         if n % 50 == 0:
@@ -664,7 +688,8 @@ def process_video(
                     jf.write(json.dumps(r.record) + "\n")
                     frame_data = {**r.record, "strobe_energy": round(float(r.strobe_energy), 3)}
                     metadata.append(frame_data)
-                    draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"], label)
+                    draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"], label,
+                         lightbars=r.lightbars)
                     out.write(r.frame)
                     idx = r.index + 1
                     if frame_callback and idx % 4 == 0:
