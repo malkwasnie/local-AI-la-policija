@@ -74,3 +74,24 @@ def test_stale_swiatlo_z_szumem_nie_miga():
 def test_za_krotka_historia_nie_alarmuje():
     seq = [_frame(RED if i % 2 == 0 else None) for i in range(3)]
     assert not _run(seq).flashing
+
+
+def test_odbicie_w_fazie_jest_tlumione():
+    det = FlashDetector(fps=FPS)
+    roi = (0, 0, W, H)
+    for i in range(40):
+        on = (i // 6) % 2 == 0
+        det.update(1, _frame(BLUE if on else None), roi)  # zrodlo: duza plama
+        det.update(2, _frame(BLUE if on else None, box=(50, 12, 62, 18)), roi)  # odbicie: mala plama
+        det.step()
+    assert det.reflections([1, 2]) == {2}
+
+
+def test_niezalezne_migania_nie_sa_tlumione():
+    det = FlashDetector(fps=FPS)
+    roi = (0, 0, W, H)
+    for i in range(40):
+        det.update(1, _frame(BLUE if (i // 6) % 2 == 0 else None), roi)
+        det.update(2, _frame(RED if (i // 4) % 3 == 0 else None), roi)
+        det.step()
+    assert det.reflections([1, 2]) == set()
