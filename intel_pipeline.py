@@ -1,0 +1,210 @@
+"""Lokalny silnik MP4. INTEL_PIPELINE_BACKEND=dlstreamer wymusza DL Streamer."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from collections import deque
+from contextlib import ExitStack
+from pathlib import Path
+
+import cv2
+import numpy as np
+import openvino as ov
+
+ROOT = Path(__file__).resolve().parent
+MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
+LABELS = ["policja", "straz_pozarna", "pogotowie", "lightbar"]
+
+
+def _detector(device, tmp, source):
+    def available(args):
+        return shutil.which(args[0]) and subprocess.run(
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode == 0
+
+    backend = os.getenv("INTEL_PIPELINE_BACKEND", "auto")
+    if backend not in {"auto", "dlstreamer", "openvino"}:
+        raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
+    if backend == "dlstreamer" or (backend == "auto" and (
+        available(["gst-inspect-1.0", "gvadetect"]) or
+        Path("/opt/intel/dlstreamer/scripts/setup_dls_env.sh").exists() or
+        available(["docker", "info"]))):
+        path = tmp / "frames.jsonl"
+        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, MODEL,
+                        path, device], check=True)
+        with path.open() as stream:
+            for line in stream:
+                boxes = []
+                for item in json.loads(line).get("objects", []):
+                    d = item.get("detection", {})
+                    if "label_id" in d:
+                        x, y = item["x"], item["y"]
+                        boxes.append((d["label_id"], d["confidence"],
+                                      [x, y, x + item["w"], y + item["h"]]))
+                yield boxes
+        return
+
+    compiled = ov.Core().compile_model(str(MODEL), device)
+    def predict(frame):
+        h, w = frame.shape[:2]
+        ratio = min(512 / h, 512 / w)
+        rw, rh = max(1, round(w * ratio)), max(1, round(h * ratio))
+        x, y = (512-rw)//2, (512-rh)//2
+        image = np.full((512, 512, 3), 114, np.uint8)
+        image[y:y+rh, x:x+rw] = cv2.resize(frame, (rw, rh))
+        tensor = image[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32)/255
+        rows = compiled(tensor)[compiled.output(0)][0].T
+        scores = rows[:, 4:].max(axis=1)
+        result = []
+        for cls in range(4):
+            keep = (rows[:, 4:].argmax(axis=1) == cls) & (scores > .25)
+            boxes = rows[keep, :4].copy()
+            boxes[:, :2] -= boxes[:, 2:]/2
+            for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), scores[keep].tolist(), .25, .45)).flatten():
+                a, b, bw, bh = boxes[i]
+                coords = (np.array([a-x,b-y,a+bw-x,b+bh-y])/ratio).round()
+                result.append((cls, float(scores[keep][i]), coords.clip(0,[w,h,w,h]).astype(int).tolist()))
+        return result
+    while True:
+        yield predict
+
+
+def _iou(a,b):
+    area = lambda r: max(0,r[2]-r[0])*max(0,r[3]-r[1])
+    overlap = area([max(a[0],b[0]),max(a[1],b[1]),min(a[2],b[2]),min(a[3],b[3])])
+    return overlap/max(1,area(a)+area(b)-overlap)
+
+
+def _annotate(frame, boxes, tracks, t):
+    cars = sorted((b for b in boxes if b[0] in range(3)), key=lambda b:-b[1])
+    lamps = {}
+    for cls, score, box in boxes:
+        if cls != 3:
+            continue
+        x,y = (box[0]+box[2])/2,(box[1]+box[3])/2
+        owners = [( (c-a)*(d-b), i) for i,(_,_,(a,b,c,d)) in enumerate(cars)
+                  if a <= x <= c and b <= y <= d]
+        if owners:
+            i = min(owners)[1]
+            if i not in lamps or score > lamps[i][0]:
+                lamps[i] = score, box
+    active = []
+    used = set()
+    for i,(cls,score,box) in enumerate(cars):
+        matches = [(_iou(box,s["box"]), k) for k,s in tracks.items()
+                   if k not in used and s["cls"] == cls and t-s["t"] < .6]
+        overlap,k = max(matches, default=(0,0))
+        if overlap < .2:
+            k = max(tracks, default=0)+1
+            tracks[k] = dict(history=deque(), until=-1)
+        s = tracks[k]
+        used.add(k)
+        s.update(cls=cls, box=box, t=t)
+        a,b,c,d = box
+        lamp = lamps.get(i)
+        if lamp:
+            _,(l,u,r,v) = lamp
+            s["relative"] = [(l-a)/max(c-a,1),(u-b)/max(d-b,1),
+                             (r-a)/max(c-a,1),(v-b)/max(d-b,1)]
+        if "relative" in s:
+            l,u,r,v = np.rint(np.array(s["relative"])*[c-a,d-b,c-a,d-b]+[a,b,a,b]).astype(int)
+            roi = frame[max(0,u):max(0,v),max(0,l):max(0,r)]
+            if roi.size:
+                hist = s["history"]
+                hist.append((t,float(np.percentile(roi.max(axis=2),85))))
+                while hist and t-hist[0][0]>1.4:
+                    hist.popleft()
+                values = np.array([p for _,p in hist])
+                lo,hi = np.percentile(values,[15,85])
+                if hi-lo >= 35:
+                    states = values[ (values < lo+(hi-lo)*.3) | (values > hi-(hi-lo)*.3)] > (lo+hi)/2
+                    if np.count_nonzero(states[1:] & ~states[:-1]) >= 2:
+                        s["until"] = t+.25
+        on = t <= s["until"]
+        if on:
+            vehicle = dict(confidence=score, box_2d=box)
+            if lamp:
+                vehicle["lightbar_box_2d"] = lamp[1]
+            active.append(vehicle)
+        if lamp:
+            l,u,r,v = lamp[1]
+            cv2.rectangle(frame,(l,u),(r,v),(255,200,0),1)
+        cv2.rectangle(frame,(a,b),(c,d),(0,220,80),2)
+        cv2.putText(frame,LABELS[cls]+(" MIGA" if on else ""), (a,max(20,b-4)),
+                    cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,80),2)
+    for k in list(tracks):
+        if t-tracks[k]["t"] > 1:
+            del tracks[k]
+    return dict(emergency_active=bool(active), vehicles=active)
+
+
+def process_video(
+    input_mp4_path: str,
+    output_mp4_path: str,
+    output_json_path: str,
+    device: str = "AUTO",
+    progress_callback=None
+) -> tuple[list[dict], float]:
+    source, video, metadata = map(lambda p: Path(p).resolve(),
+                                  (input_mp4_path, output_mp4_path, output_json_path))
+    if len({source, video, metadata}) != 3:
+        raise ValueError("Wejście, wyjście MP4 i JSON wymagają różnych ścieżek")
+    device = device.upper().replace("IGPU","GPU")
+    if device not in {"AUTO","CPU","GPU","NPU"}:
+        raise ValueError("Obsługiwane urządzenia: AUTO, CPU, GPU, NPU")
+    start = time.monotonic()
+    records, tracks = [], {}
+    for target in (video, metadata):
+        target.parent.mkdir(parents=True,exist_ok=True)
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=video.parent)))
+        jtmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=metadata.parent))) / "frames.json"
+        cap = cv2.VideoCapture(str(source))
+        stack.callback(cap.release)
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        ok, frame = cap.read()
+        if not ok or not fps > 0:
+            raise ValueError(f"Nie można odczytać filmu {source}")
+        h,w = frame.shape[:2]
+        total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        detector = _detector(device,tmp,source)
+        stack.callback(detector.close)
+        if progress_callback:
+            progress_callback(0.)
+        cmd = ["ffmpeg","-v","error","-f","rawvideo","-pix_fmt","bgr24","-s",f"{w}x{h}",
+               "-r",str(fps),"-i","pipe:0","-i",str(source),"-map","0:v","-map","1:a:0?",
+               "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","veryfast",
+               "-pix_fmt","yuv420p","-c:a","aac","-movflags","+faststart",str(tmp/"output.mp4")]
+        proc = subprocess.Popen(cmd,stdin=subprocess.PIPE)
+        try:
+            while ok:
+                det = next(detector,None)
+                if det is None:
+                    raise RuntimeError("Brakuje klatki w metadanych DL Streamera")
+                boxes = det(frame) if callable(det) else det
+                records.append(_annotate(frame,boxes,tracks,(len(records))/fps))
+                rate = len(records)/max(time.monotonic()-start,.0001)
+                cv2.putText(frame,f"{rate:.1f} FPS",(10,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(0,255,255),2)
+                proc.stdin.write(frame.tobytes())
+                if progress_callback and total>0 and len(records)%8==0:
+                    progress_callback(min(.99,len(records)/total))
+                ok,frame = cap.read()
+            if not callable(det) and next(detector,None) is not None:
+                raise RuntimeError("Nadmiar klatek w metadanych DL Streamera")
+            proc.stdin.close()
+            if proc.wait():
+                raise RuntimeError("Błąd kodowania MP4")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdin.close()
+        jtmp.write_text(json.dumps(records,allow_nan=False))
+        (tmp/"output.mp4").replace(video)
+        jtmp.replace(metadata)
+    average = len(records)/(time.monotonic()-start)
+    if progress_callback:
+        progress_callback(1.)
+    return records, average
