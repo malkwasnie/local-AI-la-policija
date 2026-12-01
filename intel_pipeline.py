@@ -46,7 +46,7 @@ def _detector(device, tmp, source):
                 yield boxes
         return
 
-    compiled = ov.Core().compile_model(str(MODEL), device)
+    compiled = ov.Core().compile_model(str(MODEL), device, {"PERFORMANCE_HINT": "LATENCY"})
     def predict(frame):
         h, w = frame.shape[:2]
         ratio = min(512 / h, 512 / w)
@@ -79,6 +79,37 @@ def _iou(a,b):
 
 def _annotate(frame, boxes, tracks, t):
     cars = sorted((b for b in boxes if b[0] in range(3)), key=lambda b:-b[1])
+    h,w = frame.shape[:2]
+    predictions = {}
+    for key,track in list(tracks.items()):
+        age = t-track["t"]
+        if age > .30:
+            del tracks[key]
+            continue
+        dx,dy = track["velocity"]*age
+        projected = np.array(track["box"])+[dx,dy,dx,dy]
+        predictions[key] = projected.round().clip(0,[w,h,w,h]).astype(int).tolist()
+    keys = []
+    used = set()
+    for cls,score,box in cars:
+        matches = [(_iou(box,pred),k) for k,pred in predictions.items()
+                   if tracks[k]["cls"] == cls and k not in used]
+        overlap,k = max(matches,default=(0,0))
+        if overlap < .2:
+            k = max(tracks,default=0)+1
+            tracks[k] = dict(history=deque(),until=-1,velocity=np.zeros(2),hits=0)
+        track = tracks[k]
+        if track["hits"] and t > track["t"]:
+            delta = np.array(box)-track["box"]
+            v = (delta[:2]+delta[2:])/(2*(t-track["t"]))
+            track["velocity"] = v if track["hits"]==1 else .6*v+.4*track["velocity"]
+        track.update(cls=cls,score=score,box=box,t=t,hits=track["hits"]+1)
+        used.add(k)
+        keys.append(k)
+    for k,box in predictions.items():
+        if k not in used and box[2]>box[0] and box[3]>box[1]:
+            cars.append((tracks[k]["cls"],tracks[k]["score"],box))
+            keys.append(k)
     lamps = {}
     for cls, score, box in boxes:
         if cls != 3:
@@ -91,17 +122,9 @@ def _annotate(frame, boxes, tracks, t):
             if i not in lamps or score > lamps[i][0]:
                 lamps[i] = score, box
     active = []
-    used = set()
+    drawings = []
     for i,(cls,score,box) in enumerate(cars):
-        matches = [(_iou(box,s["box"]), k) for k,s in tracks.items()
-                   if k not in used and s["cls"] == cls and t-s["t"] < .6]
-        overlap,k = max(matches, default=(0,0))
-        if overlap < .2:
-            k = max(tracks, default=0)+1
-            tracks[k] = dict(history=deque(), until=-1)
-        s = tracks[k]
-        used.add(k)
-        s.update(cls=cls, box=box, t=t)
+        s = tracks[keys[i]]
         a,b,c,d = box
         lamp = lamps.get(i)
         if lamp:
@@ -113,26 +136,32 @@ def _annotate(frame, boxes, tracks, t):
             roi = frame[max(0,u):max(0,v),max(0,l):max(0,r)]
             if roi.size:
                 hist = s["history"]
-                hist.append((t,float(np.percentile(roi.max(axis=2),85))))
+                sample = roi[::max(1,(roi.shape[0]+31)//32),::max(1,(roi.shape[1]+63)//64)]
+                hue,sat,val = cv2.split(cv2.cvtColor(sample,cv2.COLOR_BGR2HSV))
+                beacon = (hue<=10) | (hue>=170) | ((hue>=95) & (hue<=135))
+                color = np.where(beacon,sat.astype(np.float32)*val/255,0)
+                hist.append((t,np.percentile(val,85),np.percentile(color,90)))
                 while hist and t-hist[0][0]>1.4:
                     hist.popleft()
-                values = np.array([p for _,p in hist])
-                lo,hi = np.percentile(values,[15,85])
-                if hi-lo >= 35:
-                    states = values[ (values < lo+(hi-lo)*.3) | (values > hi-(hi-lo)*.3)] > (lo+hi)/2
-                    if np.count_nonzero(states[1:] & ~states[:-1]) >= 2:
-                        s["until"] = t+.25
+                for values in np.asarray(hist)[:,1:].T:
+                    lo,hi = np.percentile(values,[15,85])
+                    if hi-lo >= 35:
+                        states = values[ (values < lo+(hi-lo)*.3) | (values > hi-(hi-lo)*.3)] > (lo+hi)/2
+                        if np.count_nonzero(states[1:] & ~states[:-1]) >= 2:
+                            s["until"] = t+.25
         on = t <= s["until"]
         if on:
             vehicle = dict(confidence=score, box_2d=box)
             if lamp:
                 vehicle["lightbar_box_2d"] = lamp[1]
             active.append(vehicle)
+        drawings.append((cls,box,lamp,on,keys[i] not in used))
+    for cls,(a,b,c,d),lamp,on,predicted in drawings:
         if lamp:
             l,u,r,v = lamp[1]
             cv2.rectangle(frame,(l,u),(r,v),(255,200,0),1)
         cv2.rectangle(frame,(a,b),(c,d),(0,220,80),2)
-        cv2.putText(frame,LABELS[cls]+(" MIGA" if on else ""), (a,max(20,b-4)),
+        cv2.putText(frame,LABELS[cls]+(" ~" if predicted else "")+(" MIGA" if on else ""), (a,max(20,b-4)),
                     cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,80),2)
     for k in list(tracks):
         if t-tracks[k]["t"] > 1:
@@ -175,7 +204,7 @@ def process_video(
             progress_callback(0.)
         cmd = ["ffmpeg","-v","error","-f","rawvideo","-pix_fmt","bgr24","-s",f"{w}x{h}",
                "-r",str(fps),"-i","pipe:0","-i",str(source),"-map","0:v","-map","1:a:0?",
-               "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","veryfast",
+               "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","ultrafast",
                "-pix_fmt","yuv420p","-c:a","aac","-movflags","+faststart",str(tmp/"output.mp4")]
         proc = subprocess.Popen(cmd,stdin=subprocess.PIPE)
         try:
@@ -183,7 +212,11 @@ def process_video(
                 det = next(detector,None)
                 if det is None:
                     raise RuntimeError("Brakuje klatki w metadanych DL Streamera")
-                boxes = det(frame) if callable(det) else det
+                if callable(det):
+                    interval = max(1,min(8,round(fps*.16)))
+                    boxes = det(frame) if len(records)%interval == 0 else []
+                else:
+                    boxes = det
                 records.append(_annotate(frame,boxes,tracks,(len(records))/fps))
                 rate = len(records)/max(time.monotonic()-start,.0001)
                 cv2.putText(frame,f"{rate:.1f} FPS",(10,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(0,255,255),2)
