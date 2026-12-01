@@ -379,6 +379,7 @@ class Decider:
             score = fr.score
             strobe = max(strobe, fr.score)
             lb_box = None  # tylko ramka z detektora belki (swiatla_wlaczone), bez zgadywania
+            lb_seen = None  # klatka, w ktorej detektor faktycznie widzial belke
             mem = lb_mem.get(tid)
             if mem and n - mem[3] <= LIGHTBAR_TTL:
                 mbox, mcls, mconf, _, vbox_then = mem
@@ -391,6 +392,7 @@ class Decider:
                     score = max(0.0, score - LIGHTBAR_OFF_PENALTY)
                 if mcls == 0:
                     lb_box = det_box
+                    lb_seen = mem[3]
             # Pojazd uciety przez krawedz kadru: ksztalt obszaru zmienia sie z klatki na klatke.
             if touches_edge(box, frame.shape):
                 score = min(score, 0.49)
@@ -398,12 +400,12 @@ class Decider:
                 print(f"dbg f={n} t={tid} s={score:.2f} "
                       + " ".join(f"{k}={v:.2f}" for k, v in fr.per_color.items())
                       + f" peak={fr.peak} box={_ibox(box)}", file=sys.stderr)
-            cands[tid] = (box, lb_box, score, roi_box, fr.peak)
+            cands[tid] = (box, lb_box, score, roi_box, fr.peak, lb_seen)
 
         suppressed = suppress_overlaps({t: (c[0], c[4], c[2]) for t, c in cands.items()})
         suppressed |= flash.reflections([t for t, c in cands.items() if c[2] >= FLASH_ON])
         active: dict[int, dict] = {}
-        for tid, (box, lb_box, score, roi_box, _) in cands.items():
+        for tid, (box, lb_box, score, roi_box, _, lb_seen) in cands.items():
             lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
             flashing = (score >= FLASH_ON and tid not in suppressed
                         and service_gate(votes, tid, lb_recent, self.strict))
@@ -412,7 +414,8 @@ class Decider:
             st.last_box = _ibox(box)
             if lb_box is not None:
                 st.last_lightbar = _ibox(lb_box)
-                st.last_lightbar_n = n
+                # Wiek ramki liczony od detekcji, nie od klatki, w ktorej ja przesunieto.
+                st.last_lightbar_n = lb_seen
             if flashing:
                 st.last_conf = combine_confidence(score, confs[tid])
                 st.last_score = score
@@ -429,6 +432,10 @@ class Decider:
                            "lightbar_box_2d": (st.last_lightbar
                                                if n - st.last_lightbar_n <= LIGHTBAR_TTL else None),
                            "score": st.last_score, "held": True}
+        if self.strict and votes is not None:
+            # Tryb pojazdy: podtrzymanie histerezy nie moze trzymac alarmu na tracku,
+            # ktorego glosowanie przeszlo na klase zwykly.
+            active = {t: v for t, v in active.items() if votes.is_service(t)}
         for tid, v in active.items():
             v["type"] = None
             if votes is not None:

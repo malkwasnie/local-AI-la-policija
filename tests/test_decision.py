@@ -127,3 +127,40 @@ def test_strict_ttal_jak_w_trybie_coco():
                 return i
     assert first_alarm(Decider(FPS, W, H)) == first_alarm(Decider(FPS, W, H, strict=True),
                                                           service_dets={1: (0, 0.9)})
+
+
+def test_strict_glosy_przechodza_na_zwykly_konczy_alarm():
+    """Track aktywny jako sluzba, potem glosowanie przechodzi na klase 4: alarm gasnie od razu,
+    bez podtrzymania przez histereze."""
+    d = Decider(FPS, W, H, strict=True)
+    on = None
+    for i in range(40):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)})
+        if rec["emergency_active"]:
+            on = i
+    assert on is not None
+    for i in range(40, 120):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (4, 0.9)})
+        if not d.votes.is_service(1):
+            assert not rec["emergency_active"]
+
+
+def test_wiek_ramki_belki_od_detekcji():
+    """Ramka belki z jednej detekcji (klatka 15) nie moze przetrwac dluzej niz LIGHTBAR_TTL
+    od tej klatki, takze gdy pojazd znika, a alarm trwa z podtrzymania histerezy."""
+    d = Decider(FPS, W, H, strict=True)
+    lb_box = [240.0, 105.0, 360.0, 135.0]
+    det_n = 15
+    gone = det_n + decision.LIGHTBAR_TTL + 1
+
+    def lb(boxes):
+        return {t: ([(lb_box, 0, 0.9)] if d.n == det_n else []) for t in boxes}
+
+    late_boxes = []
+    for i in range(60):
+        vis = i < gone
+        rec, _ = d.step(_frame(i), {1: BOX} if vis else {}, {1: 0.9} if vis else {}, None,
+                        {1: (0, 0.9)} if vis else {}, lightbar_fn=lb)
+        if i > det_n + decision.LIGHTBAR_TTL and any("lightbar_box_2d" in v for v in rec["vehicles"]):
+            late_boxes.append(i)
+    assert late_boxes == []
