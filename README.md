@@ -395,7 +395,12 @@ $PY scripts/zestawienie_wariantow.py wyniki --segmenty segmenty-zespol.csv --fil
 
 Jedno przejście po 24 filmach trwa na NPU około 2,5 minuty.
 
+Ustawienia domyślne na NPU i iGPU (24 filmy, 5903 klatki). Pomiar iGPU szedł, gdy inna osoba z zespołu przetwarzała na laptopie wideo (obciążenie systemu około 6), więc FPS iGPU jest niemiarodajny i stanowi dolne oszacowanie. Pełnego pomiaru na CPU laptopa nie ma: został przerwany, żeby zwolnić laptop. Suma klatek z alarmem obejmuje wszystkie filmy, także `18s` i segmenty `negatyw`, i pokazuje, czy wynik zależy od urządzenia.
 
+| Wariant | Urządzenie | FPS łącznie | FPS najwolniejszego filmu | Średnio ms na klatkę z detekcją | Największe p95 ms | Klatki z alarmem (wszystkie filmy) |
+|---|---|---|---|---|---|---|
+| `n640-zoom` | NPU | 36.6 | 29.3 | 42.6 | 54.8 | 3368 |
+| `n640-zoom` | GPU | 8.8 | 5.3 | 174.1 | 363.4 | 3380 |
 
 Arkusze stykowe filmów zespołu (6 klatek z każdego filmu; wycinek wokół pojazdu tam, gdzie ustawienia domyślne dały alarm, napis `ALARM` to wynik tego wariantu):
 
@@ -487,7 +492,8 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | Diagnostyka na klatkach z filmów zespołu | gotowe |
 | Pełny pomiar wariantów na 24 filmach zespołu (NPU) i wybór modelu domyślnego | gotowe, domyślny bez zmian |
 | NPU z wejściem 736x1280 | zweryfikowane pełnym pomiarem (38,9 kl./s całego potoku) |
-| iGPU i CPU | pomiar ustawień domyślnych w toku (2026-12-02) |
+| iGPU | działa: 24 z 24 filmów, wynik zbliżony do NPU (3278 wobec 3263 klatek z alarmem w `sluzby`); FPS niemiarodajny (8,8 kl./s przy obciążonym laptopie), tabela urządzeń w sekcji „Pomiar na filmach zespołu” |
+| CPU laptopa Intel | pełny pomiar przerwany, niezmierzone; na CPU działała diagnostyka klatek (laptop) i testy poprawności (MacBook) |
 | `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
 | Fine-tuning według procedury wyżej | niewykonane |
 
