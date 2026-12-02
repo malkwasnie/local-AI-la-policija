@@ -57,50 +57,77 @@ def _detector(device, tmp, source):
     vehicles = load("pojazdy-legion-n640-20261201_openvino_model")
     lights = load("lightbar-legion-n640-20261201_openvino_model")
 
-    def predict(frame):
-        h, w = frame.shape[:2]
-        ratio = min(640 / h, 640 / w)
-        rw, rh = max(1, round(w * ratio)), max(1, round(h * ratio))
-        x, y = (640 - rw) // 2, (640 - rh) // 2
+    def _infer_crop(crop_bgr, offset_x, offset_y, is_zoom=False):
+        ch, cw = crop_bgr.shape[:2]
+        ratio = min(640 / ch, 640 / cw)
+        rw, rh = max(1, round(cw * ratio)), max(1, round(ch * ratio))
+        px, py = (640 - rw) // 2, (640 - rh) // 2
         image = np.full((640, 640, 3), 114, np.uint8)
-        image[y:y + rh, x:x + rw] = cv2.resize(frame, (rw, rh))
+        image[py:py + rh, px:px + rw] = cv2.resize(crop_bgr, (rw, rh))
         tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        result = []
 
-        # 1. Wyższy próg (.48) odrzuca zwykłe auta cywilne
+        crop_res = []
+        v_thresh = .34 if is_zoom else .44
         rows = vehicles(tensor)[vehicles.output(0)][0].T
         classes = rows[:, 4:].argmax(axis=1)
         scores = rows[:, 4:].max(axis=1)
-        keep = (scores >= .48) & (classes < 3)
+        keep = (scores >= v_thresh) & (classes < 3)
         boxes = rows[keep, :4].copy()
         boxes[:, :2] -= boxes[:, 2:] / 2
         labels, confidence = classes[keep], scores[keep]
 
-        has_emergency_vehicle = False
-        for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), .48, .55)).flatten():
+        has_emerg = False
+        for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), v_thresh, .55)).flatten():
             a, b, bw, bh = boxes[i]
-            coords = (np.array([a - x, b - y, a + bw - x, b + bh - y]) / ratio).round().clip(0, [w, h, w, h]).astype(int)
+            coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
+            coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
             if coords[2] > coords[0] and coords[3] > coords[1]:
                 cls_id = int(labels[i])
-                result.append((cls_id, float(confidence[i]), coords.tolist()))
+                crop_res.append((cls_id, float(confidence[i]), coords))
                 if cls_id in EMERGENCY_CLASSES:
-                    has_emergency_vehicle = True
+                    has_emerg = True
 
-        # 2. Szukamy belki świetlnej (lightbar) na wykrytych pojazdach służb
-        if has_emergency_vehicle:
+        if has_emerg:
             l_rows = lights(tensor)[lights.output(0)][0].T
             l_scores = l_rows[:, 4:].max(axis=1)
-            l_keep = l_scores >= .25
+            l_keep = l_scores >= .20
             l_boxes = l_rows[l_keep, :4].copy()
             l_boxes[:, :2] -= l_boxes[:, 2:] / 2
             l_conf = l_scores[l_keep]
-            for i in np.asarray(cv2.dnn.NMSBoxes(l_boxes.tolist(), l_conf.tolist(), .25, .55)).flatten():
+            for i in np.asarray(cv2.dnn.NMSBoxes(l_boxes.tolist(), l_conf.tolist(), .20, .55)).flatten():
                 a, b, bw, bh = l_boxes[i]
-                coords = (np.array([a - x, b - y, a + bw - x, b + bh - y]) / ratio).round().clip(0, [w, h, w, h]).astype(int)
+                coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
+                coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
                 if coords[2] > coords[0] and coords[3] > coords[1]:
-                    result.append((LIGHTBAR_CLASS, float(l_conf[i]), coords.tolist()))
+                    crop_res.append((LIGHTBAR_CLASS, float(l_conf[i]), coords))
 
-        return result
+        return crop_res
+
+    def predict(frame):
+        h, w = frame.shape[:2]
+        # 1. Detekcja na pełnym kadrze (bliskie i średnie pojazdy)
+        raw_detections = _infer_crop(frame, 0, 0, is_zoom=False)
+
+        # 2. ZOOM na szeroką strefę drogi (10%-90% szerokości, 15%-80% wysokości)
+        zx1, zy1 = int(w * 0.10), int(h * 0.15)
+        zx2, zy2 = int(w * 0.90), int(h * 0.80)
+        if (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
+            raw_detections.extend(_infer_crop(frame[zy1:zy2, zx1:zx2], zx1, zy1, is_zoom=True))
+
+        # 3. Połączenie wyników z obu widoków i usunięcie duplikatów przez NMS
+        final_result = []
+        for cls_group in (EMERGENCY_CLASSES, {LIGHTBAR_CLASS}):
+            grp = [d for d in raw_detections if d[0] in cls_group]
+            if not grp:
+                continue
+            g_boxes = [[d[2][0], d[2][1], d[2][2] - d[2][0], d[2][3] - d[2][1]] for d in grp]
+            g_scores = [d[1] for d in grp]
+            for idx in np.asarray(cv2.dnn.NMSBoxes(g_boxes, g_scores, .20, .50)).flatten():
+                cls_id, conf, coords = grp[idx]
+                coords = np.clip(coords, 0, [w, h, w, h]).tolist()
+                final_result.append((cls_id, conf, coords))
+
+        return final_result
 
     while True:
         yield predict
@@ -232,7 +259,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
     min_saturation = round(140 - 100 * hsv_sensitivity)
     min_pulse = 55 - 40 * hsv_sensitivity
 
-    # 3. Weryfikacja pulsowania wyłącznie dla pojazdów posiadających belkę lightbar
+    # 3. Dla każdego wykrytego pojazdu służb wyznaczamy belkę (z modelu lights lub górę dachu)
     for i, (cls, score, box) in enumerate(cars):
         s = tracks[keys[i]]
         a, b, c, d = box
@@ -242,6 +269,9 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         if lamp:
             _, (l, u, r, v) = lamp
             s["relative"] = [(l - a) / bw, (u - b) / bh, (r - a) / bw, (v - b) / bh]
+        elif "relative" not in s:
+            # Jeśli dalekie auto nie ma jeszcze osobnego boxa lightbar, sprawdzamy górne 25% jego dachu
+            s["relative"] = [0.20, 0.0, 0.80, 0.25]
 
         lightbar = None
         if "relative" in s:
@@ -284,20 +314,16 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                     rises = times[stable][1:][states[1:] & ~states[:-1]]
                     periods = np.diff(rises)
                     repeated = rises[1:][(periods >= .10) & (periods <= 1.1)]
-                    # Wymagane rzeczywiste powtarzalne pulsowanie (co najmniej 2 błyski z rzędu)
                     if repeated.size:
                         s["until"] = max(s["until"], float(repeated[-1]) + .75)
 
-        # 4. Decyzja: pojazd służb + belka lightbar + potwierdzone miganie = EMERGENCY
         on = lightbar is not None and t <= s["until"]
         if on:
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
         drawings.append((cls, box, lightbar, on, keys[i] not in used))
 
-    # Ukrywamy zwykłe auta bez belki świetlnej, rysujemy tylko pojazdy służb z lightbarem
+    # Rysujemy wszystkie wykryte pojazdy służb (czerwony = aktywny, zielony = wykryty/nie miga)
     for cls, (a, b, c, d), lightbar, on, predicted in drawings:
-        if not lightbar and not on:
-            continue
         if lightbar:
             l, u, r, v = lightbar
             cv2.rectangle(frame, (l, u), (r, v), (0, 255, 255), 2)
