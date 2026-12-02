@@ -72,7 +72,7 @@ LIGHTBAR_ALARM_CONF = _env_f("LIGHTBAR_ALARM_CONF", 0.4)
 LIGHTBAR_EMA = _env_f("LIGHTBAR_EMA", 0.5)
 LIGHTBAR_BOX_CLASSES = {int(c) for c in os.environ.get("LIGHTBAR_BOX_CLASSES", "0,2").split(",") if c.strip()}
 DEBUG = bool(os.environ.get("DEBUG_FLASH"))
-MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.035)  # min. krotszy bok ramki pojazdu / szerokosc klatki
+MIN_BOX_FRAC = _env_f("MIN_BOX_FRAC", 0.02)  # min. krotszy bok ramki pojazdu / szerokosc klatki
 FLASH_ON = _env_f("FLASH_ON", 0.5)  # prog score migania dla jednej klatki
 # Detektor pojazdow sluzb: klasy 0-3 sluzby, 4 zwykly.
 SERVICE_NAMES = {0: "POLICJA", 1: "STRAZ", 2: "POGOTOWIE", 3: "SLUZBY", 4: "ZWYKLY"}
