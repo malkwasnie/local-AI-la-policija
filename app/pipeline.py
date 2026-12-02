@@ -487,6 +487,7 @@ class PojazdyDetector:
 # ---------------------------------------------------------------- rysowanie
 
 
+FPS_MIN_SAMPLES = 10  # napis FPS na wideo dopiero od tej klatki (wczesniej "FPS --")
 # Ramki belki rysowane przez tyle klatek od detekcji (przesuwane z pojazdem); domyslnie LIGHTBAR_TTL.
 LIGHTBAR_DRAW_AGE = int(_env_f("LIGHTBAR_DRAW_AGE", LIGHTBAR_TTL))
 
@@ -527,7 +528,7 @@ def draw(frame, all_tracks, active, fps, emergency, label: str | None = None,
         cv2.putText(frame, txt, (lx1, ly2 + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
     h = frame.shape[0]
     scale = max(0.6, h / 1080 * 1.2)
-    head = f"FPS {fps:5.1f}" + (f"  {label}" if label else "")
+    head = (f"FPS {fps:5.1f}" if fps > 0 else "FPS   --") + (f"  {label}" if label else "")
     cv2.putText(frame, head, (10, int(30 * scale)), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4)
     cv2.putText(frame, head, (10, int(30 * scale)), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 255, 0), 2)
     if emergency:
@@ -568,9 +569,11 @@ def analyze(cap, detect: Callable[[object, int], FrameDets], fps: float, width: 
         lb_fn = (lambda boxes, f=frame, k=n: lb_crops(f, k, boxes)) if lb_crops else None
         rec, active = decider.step(frame, tracks, confs, lb_dets, service_dets, lightbar_fn=lb_fn)
         dt = time.perf_counter() - t0
-        times.append(dt)
+        if n > 0:  # pierwsza klatka zawiera kompilacje modelu na urzadzeniu (sekundy)
+            times.append(dt)
+        roll_fps = len(times) / sum(times) if sum(times) > 0 else 0.0
         yield FrameResult(n, frame, tracks, rec, active, decider.strobe_energy, dt * 1000.0,
-                          len(times) / sum(times) if sum(times) > 0 else 0.0,
+                          roll_fps,
                           current_lightbars(decider.lb_mem, tracks, n))
         n += 1
 
@@ -604,7 +607,7 @@ def run(args) -> dict:
         if jf:
             jf.write(json.dumps(r.record) + "\n")
         if writer:
-            draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"], lightbars=r.lightbars)
+            draw(r.frame, r.tracks, r.active, r.fps if r.index >= FPS_MIN_SAMPLES else 0.0, r.record["emergency_active"], lightbars=r.lightbars)
             writer.write(r.frame)
         n += 1
         if n % 50 == 0:
@@ -847,7 +850,7 @@ def process_video(
                     jf.write(json.dumps(r.record) + "\n")
                     frame_data = {**r.record, "strobe_energy": round(float(r.strobe_energy), 3)}
                     metadata.append(frame_data)
-                    draw(r.frame, r.tracks, r.active, r.fps, r.record["emergency_active"], label,
+                    draw(r.frame, r.tracks, r.active, r.fps if r.index >= FPS_MIN_SAMPLES else 0.0, r.record["emergency_active"], label,
                          lightbars=r.lightbars)
                     out.write(r.frame)
                     idx = r.index + 1
