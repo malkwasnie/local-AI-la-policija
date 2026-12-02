@@ -1,0 +1,12 @@
+# Postęp treningu — lightbar 1280px (na żywo)
+
+Model YOLO11n lightbar (2 klasy: `swiatla_wlaczone` / `swiatla_wylaczone`), rozdzielczość 1280px, batch 8, do 60 epok, cache na dysku.
+
+Zbiór: 3483 train / 1391 val. Start z wag z Legiona.
+
+> Uwaga: mAP50 lightbar jest niski, bo rozróżnienie „światła włączone/wyłączone" z pojedynczej klatki to trudne zadanie.
+
+| Czas | Epoka | mAP50 | mAP50-95 |
+|------|-------|-------|----------|
+| 03:34 | 1/60 | 0.328 | 0.111 |
+| 03:35 | 2/60 | 0.272 | 0.098 |
