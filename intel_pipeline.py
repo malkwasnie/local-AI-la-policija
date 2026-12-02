@@ -12,6 +12,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import openvino as ov
+from siren_audio import siren_seconds
 
 ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
@@ -27,10 +28,7 @@ def _detector(device, tmp, source):
     backend = os.getenv("INTEL_PIPELINE_BACKEND", "auto")
     if backend not in {"auto", "dlstreamer", "openvino"}:
         raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
-    if backend == "dlstreamer" or (backend == "auto" and (
-        available(["gst-inspect-1.0", "gvadetect"]) or
-        Path("/opt/intel/dlstreamer/scripts/setup_dls_env.sh").exists() or
-        available(["docker", "info"]))):
+    if backend == "dlstreamer":
         path = tmp / "frames.jsonl"
         subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, MODEL,
                         path, device], check=True)
@@ -46,26 +44,39 @@ def _detector(device, tmp, source):
                 yield boxes
         return
 
-    compiled = ov.Core().compile_model(str(MODEL), device, {"PERFORMANCE_HINT": "LATENCY"})
+    core = ov.Core()
+    def load(name):
+        return core.compile_model(str(ROOT / "models" / name / "best.xml"), device,
+                                  {"PERFORMANCE_HINT": "LATENCY"})
+    vehicles = load("pojazdy-legion-n640-20261201_openvino_model")
+    lights = load("lightbar-legion-n640-20261201_openvino_model")
+
     def predict(frame):
         h, w = frame.shape[:2]
-        ratio = min(512 / h, 512 / w)
+        ratio = min(640 / h, 640 / w)
         rw, rh = max(1, round(w * ratio)), max(1, round(h * ratio))
-        x, y = (512-rw)//2, (512-rh)//2
-        image = np.full((512, 512, 3), 114, np.uint8)
+        x, y = (640-rw)//2, (640-rh)//2
+        image = np.full((640, 640, 3), 114, np.uint8)
         image[y:y+rh, x:x+rw] = cv2.resize(frame, (rw, rh))
-        tensor = image[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32)/255
-        rows = compiled(tensor)[compiled.output(0)][0].T
-        scores = rows[:, 4:].max(axis=1)
+        tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)/255
         result = []
-        for cls in range(4):
-            keep = (rows[:, 4:].argmax(axis=1) == cls) & (scores > .25)
+        for model, threshold in ((vehicles, .50), (lights, .35)):
+            if model is lights and not result:
+                break
+            rows = model(tensor)[model.output(0)][0].T
+            classes = rows[:, 4:].argmax(axis=1)
+            scores = rows[:, 4:].max(axis=1)
+            keep = scores >= threshold
+            if model is vehicles:
+                keep &= classes < 3
             boxes = rows[keep, :4].copy()
             boxes[:, :2] -= boxes[:, 2:]/2
-            for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), scores[keep].tolist(), .25, .45)).flatten():
-                a, b, bw, bh = boxes[i]
-                coords = (np.array([a-x,b-y,a+bw-x,b+bh-y])/ratio).round()
-                result.append((cls, float(scores[keep][i]), coords.clip(0,[w,h,w,h]).astype(int).tolist()))
+            labels, confidence = classes[keep], scores[keep]
+            for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), threshold, .45)).flatten():
+                a,b,bw,bh = boxes[i]
+                coords = (np.array([a-x,b-y,a+bw-x,b+bh-y])/ratio).round().clip(0,[w,h,w,h]).astype(int)
+                if coords[2]>coords[0] and coords[3]>coords[1]:
+                    result.append((3 if model is lights else int(labels[i]), float(confidence[i]), coords.tolist()))
         return result
     while True:
         yield predict
@@ -131,24 +142,29 @@ def _klt_step(frame, tracks, state):
 
 def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
     gray = _klt_step(frame,tracks,klt_state)
+    observed = boxes is not None
+    boxes = boxes or []
     cars = sorted((b for b in boxes if b[0] in range(3)), key=lambda b:-b[1])
     h,w = frame.shape[:2]
     predictions = {}
     for key,track in list(tracks.items()):
         age = t-track["t"]
-        if age > .30:
+        if age > .22:
             del tracks[key]
             continue
         predictions[key] = np.asarray(track["klt_box"]).round().clip(0,[w,h,w,h]).astype(int).tolist()
     keys = []
     used = set()
-    for cls,score,box in cars:
+    for index,(cls,score,box) in enumerate(cars):
         matches = [(_iou(box,pred),k) for k,pred in predictions.items()
-                   if tracks[k]["cls"] == cls and k not in used]
+                   if k not in used]
         overlap,k = max(matches,default=(0,0))
         if overlap < .2:
             k = max(tracks,default=0)+1
             tracks[k] = dict(history=deque(),until=-1,hits=0)
+        if overlap >= .35:
+            box = np.rint(.72*np.array(box) + .28*np.array(predictions[k])).astype(int).tolist()
+            cars[index] = (cls,score,box)
         track = tracks[k]
         track.update(cls=cls,score=score,box=box,t=t,hits=track["hits"]+1)
         track["klt_box"] = box
@@ -157,6 +173,9 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         used.add(k)
         keys.append(k)
     for k,box in predictions.items():
+        if k not in used and observed:
+            del tracks[k]
+            continue
         if (k not in used and tracks[k].get("flow_valid")
                 and box[2]>box[0] and box[3]>box[1]):
             cars.append((tracks[k]["cls"],tracks[k]["score"],box))
@@ -196,22 +215,35 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                 sample = roi[::max(1,(roi.shape[0]+31)//32),::max(1,(roi.shape[1]+63)//64)]
                 hue,sat,val = cv2.split(cv2.cvtColor(sample,cv2.COLOR_BGR2HSV))
                 beacon = (hue<=10) | (hue>=170) | ((hue>=95) & (hue<=135))
-                # Measure brightness only where HSV confirms red or blue.
                 colored = np.where(beacon & (sat >= min_saturation), val, 0)
-                brightness = float(np.percentile(colored, 95))
-                hist.append((t, brightness))
-                while hist and t-hist[0][0]>1.4:
+                # Follow both ends separately: alternating lamps can have constant total brightness.
+                middle = max(1, colored.shape[1] // 2)
+                halves = (colored[:, :middle], colored[:, middle:])
+                levels = []
+                for half in halves:
+                    pixels = half.ravel()
+                    count = max(2, (pixels.size + 19) // 20)
+                    levels.append(float(np.partition(pixels, -count)[-count:].mean())
+                                  if pixels.size >= count else 0.)
+                if hist and t - hist[-1][0] > .35:
+                    hist.clear()
+                hist.append((t, *levels))
+                while hist and t - hist[0][0] > 1.6:
                     hist.popleft()
-                times, values = np.asarray(hist).T
-                low, high = np.percentile(values, [15, 85])
-                pulse = high - low
-                strobe_energy = max(strobe_energy, float(pulse / 255))
-                if pulse >= min_pulse and high >= 80:
-                    stable = (values <= low+.3*pulse) | (values >= high-.3*pulse)
-                    states = values[stable] > (low+high)/2
+                times, left, right = np.asarray(hist).T
+                for values in (left, right):
+                    low, high = np.percentile(values, [15, 90])
+                    pulse = high - low
+                    strobe_energy = max(strobe_energy, float(pulse / 255))
+                    if pulse < min_pulse or high < 80:
+                        continue
+                    stable = (values <= low + .3*pulse) | (values >= high - .3*pulse)
+                    states = values[stable] > (low + high)/2
                     rises = times[stable][1:][states[1:] & ~states[:-1]]
-                    if len(rises) >= 2:
-                        s["until"] = max(s["until"], float(rises[-1]) + .55)
+                    periods = np.diff(rises)
+                    repeated = rises[1:][(periods >= .10) & (periods <= 1.1)]
+                    if repeated.size:
+                        s["until"] = max(s["until"], float(repeated[-1]) + .55)
         on = lightbar is not None and t <= s["until"]
         if on:
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
@@ -222,9 +254,10 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
             cv2.rectangle(frame,(l,u),(r,v),(0,255,255),2)
             cv2.putText(frame,"LIGHTBAR",(l,max(15,u-4)),
                         cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,255),2)
-        cv2.rectangle(frame,(a,b),(c,d),(0,220,80),2)
+        color = (0,0,255) if on else (0,220,80)
+        cv2.rectangle(frame,(a,b),(c,d),color,4 if on else 2)
         cv2.putText(frame,LABELS[cls]+(" ~" if predicted else "")+(" MIGA" if on else ""), (a,max(20,b-4)),
-                    cv2.FONT_HERSHEY_SIMPLEX,.6,(0,220,80),2)
+                    cv2.FONT_HERSHEY_SIMPLEX,.6,color,2)
     for k in list(tracks):
         if t-tracks[k]["t"] > 1:
             del tracks[k]
@@ -239,6 +272,7 @@ def process_video(
     progress_callback=None,
     *,
     hsv_sensitivity: float = .5,
+    detect_siren: bool = True,
 ) -> tuple[list[dict], float]:
     source, video, metadata = map(lambda p: Path(p).resolve(),
                                   (input_mp4_path, output_mp4_path, output_json_path))
@@ -264,13 +298,14 @@ def process_video(
             raise ValueError(f"Nie można odczytać filmu {source}")
         h,w = frame.shape[:2]
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        audio_flags = siren_seconds(source) if detect_siren else []
         detector = _detector(device,tmp,source)
         stack.callback(detector.close)
         if progress_callback:
             progress_callback(0.)
         cmd = ["ffmpeg","-v","error","-f","rawvideo","-pix_fmt","bgr24","-s",f"{w}x{h}",
                "-r",str(fps),"-i","pipe:0","-i",str(source),"-map","0:v","-map","1:a:0?",
-               "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-preset","ultrafast",
+               "-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v","libx264","-threads","4","-preset","ultrafast",
                "-pix_fmt","yuv420p","-c:a","aac","-movflags","+faststart",str(tmp/"output.mp4")]
         proc = subprocess.Popen(cmd,stdin=subprocess.PIPE)
         try:
@@ -279,11 +314,16 @@ def process_video(
                 if det is None:
                     raise RuntimeError("Brakuje klatki w metadanych DL Streamera")
                 if callable(det):
-                    interval = max(1,min(8,round(fps*.16)))
-                    boxes = det(frame) if len(records)%interval == 0 else []
+                    interval = max(1,min(8,round(fps*.12)))
+                    boxes = det(frame) if len(records)%interval == 0 else None
                 else:
                     boxes = det
                 records.append(_annotate(frame,boxes,tracks,len(records)/fps,klt_state,hsv_sensitivity))
+                second = int((len(records)-1) / fps)
+                audible = second < len(audio_flags) and audio_flags[second]
+                records[-1]["siren_active"] = audible
+                if audible:
+                    cv2.putText(frame, "SYRENA", (10,60),cv2.FONT_HERSHEY_SIMPLEX,.85,(0,200,255),2)
                 rate = len(records)/max(time.monotonic()-start,.0001)
                 cv2.putText(frame,f"{rate:.1f} FPS",(10,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(0,255,255),2)
                 proc.stdin.write(frame.tobytes())
