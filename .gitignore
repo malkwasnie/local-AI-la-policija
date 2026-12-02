@@ -10,3 +10,5 @@ wyniki/
 *.pt
 *.onnx
 *_openvino_model/
+.streamlit/
+.cache/
