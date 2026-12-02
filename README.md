@@ -537,6 +537,50 @@ Co pokazuje po analizie:
 - wykres alarmu po klatkach i wykres pewności (oraz energii błysków, jeśli silnik ją zwraca),
 - w panelu bocznym: obciążenie CPU/RAM z `psutil` z chwili odświeżenia strony (ustawienia modeli, progów i urządzenia opisane wyżej).
 
+- podgląd klatki z suwaka: wybrana klatka z wynikowego MP4 z ramkami z jej rekordu (`box_2d`
+  czerwony przy alarmie, niebieski bez; `lightbar_box_2d` żółty), jako `<img>` z opisowym `alt`;
+  MP4 trafia raz do pliku tymczasowego, wynik jest w cache po (id wyniku, numer klatki);
+- FPS potoku z `process_video.last_run["avg_fps"]` (klatki / czas całego przetwarzania: start modelu,
+  detekcja, rysowanie, zapis); napis na wideo to średnia krocząca samej pętli, więc bywa wyższy;
+- urządzenie faktycznie użyte (`last_run["device"]`) obok wybranego oraz stan przełącznika „Alarm
+  z detekcji belki” w podpisie pod wynikiem. Przełącznik jest domyślnie włączony (decyzja zespołu);
+  wyłączenie = alarm tylko z migania (definicja z kartki zadania).
+
+![Podgląd klatki z ramkami, 1440 px](docs/ui/podglad-klatki-1440.png)
+
+Zrzut: `15s.mp4`, Legion/Legion, CPU, klatka 6 (alarm, ramka pojazdu czerwona, belki żółta).
+
+### Test zbiorczy „Wszystkie filmy”
+
+Osobna sekcja pod wyborem nagrania. Przycisk uruchamia bieżące ustawienia z panelu po kolei na
+wszystkich `*.mp4` z `POJAZDY_FILMY_DIR` (pasek „Film k z N”). Silnik zawsze zapisuje wideo, więc
+każdy film idzie do katalogu tymczasowego, usuwanym po filmie. Oczekiwania są w słowniku
+`OCZEKIWANIA` na górze `app.py`: `1.mp4` i `2.mp4` = brak służb (alarm to „fałszywy alarm”),
+`18s.mp4` = nieznane (bez oceny), reszta = służba na sygnale od początku.
+
+| Ocena | Warunek |
+|---|---|
+| OK | służba: pierwszy alarm najpóźniej 0,5 s od początku filmu (TTAL); brak służb: 0 alarmów |
+| późno | służba: pierwszy alarm po 0,5 s |
+| brak | służba: ani jednego alarmu |
+| fałszywy alarm | brak służb, a są alarmy |
+
+Tabela: film, klatki, klatki z alarmem, % alarmu, pierwszy alarm (klatka i sekundy), klatki
+z belką, FPS, oczekiwane, ocena. Nad nią: liczba OK / późno / brak / fałszywy alarm, mediana TTAL
+(filmy ze służbą), średni FPS. Dla silnika Kuby dochodzi kolumna „Śr. szerokość box_2d / kadr”.
+CSV do pobrania ma ustawienia w nazwie (`wszystkie-filmy__<model>__<belka>__<urzadzenie>__p<prog>.csv`),
+a do tabeli „Porównanie przebiegów” trafia wiersz „wszystkie filmy”.
+
+![Test zbiorczy na 7 filmach z katalogu wyników, CPU, 1440 px](docs/ui/test-zbiorczy-1440.png)
+
+Zrzut: katalog `local-AI-la-policija/wyniki` (7 filmów, filmy z naniesionymi starymi ramkami, test
+samego UI), Legion/Legion, CPU, próg 0,25: 4 OK, 3 późno, mediana TTAL 0,36 s, średni FPS 7,6.
+
+Silnik Kuby (YOLO26n 512) na `15s.mp4`, CPU: średnia szerokość `box_2d` = 0,60 szerokości kadru
+(292 ramki w 269 klatkach), czyli ramki obejmują większą część kadru, a nie sam pojazd.
+
+`.streamlit/config.toml` ma `[client] toolbarMode = "viewer"` (bez przycisku „Deploy”).
+
 Sygnał dźwiękowy jest domyślnie wyłączony. Po włączeniu gra raz, po zakończeniu analizy
 z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym, usuwanym
 zaraz po odczytaniu wyników; wideo i JSON zostają w pamięci sesji.

@@ -50,6 +50,12 @@ LIGHTBAR_MODELS = {
     "Brak": "brak",
 }
 _ENV_LOCK = threading.Lock()
+# Oczekiwania dla testu zbiorczego. Film spoza listy = służba na sygnale od początku.
+OCZEKIWANIA = {"1.mp4": "brak_sluzb", "2.mp4": "brak_sluzb", "18s.mp4": "nieznane"}
+DOMYSLNE_OCZEKIWANIE = "sluzba_od_poczatku"
+OCZEKIWANIA_ETYKIETY = {"brak_sluzb": "brak służb", "nieznane": "nieznane",
+                        "sluzba_od_poczatku": "służba od początku"}
+PROG_TTAL_S = 0.5  # pierwszy alarm w tym czasie od początku filmu = OK
 
 
 def _exists(rel) -> bool:
@@ -141,8 +147,58 @@ def _video_fps(path: str) -> float:
         cap.release()
 
 
+@st.cache_resource
+def _video_file(result_id: str, _video: bytes) -> str:
+    """Zapisuje wynikowe MP4 do pliku tymczasowego raz na wynik (cv2 nie czyta z pamięci)."""
+    fd, path = tempfile.mkstemp(prefix="pojazdy_podglad_", suffix=".mp4")
+    with os.fdopen(fd, "wb") as f:
+        f.write(_video)
+    return path
+
+
+@st.cache_data(max_entries=64)
+def _frame_preview(result_id: str, number: int, _video: bytes, _rec: dict) -> bytes | None:
+    """Klatka `number` z wynikowego MP4 z ramkami z rekordu: box_2d (czerwony przy alarmie,
+    inaczej niebieski) i lightbar_box_2d (żółty). Zwraca JPEG albo None."""
+    cap = cv2.VideoCapture(_video_file(result_id, _video))
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, number)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    if not ok:
+        return None
+    vehicle_bgr = (107, 107, 255) if _rec.get("emergency_active") else (255, 179, 77)
+    for v in _rec.get("vehicles", []):
+        for key, color in (("box_2d", vehicle_bgr), ("lightbar_box_2d", (0, 215, 255))):
+            box = v.get(key)
+            if box:
+                x1, y1, x2, y2 = (int(round(c)) for c in box)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
+    h, w = frame.shape[:2]
+    if w > 960:
+        frame = cv2.resize(frame, (960, max(1, int(h * 960 / w))))
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return buf.tobytes() if ok else None
+
+
 def _has_lightbar(rec: dict) -> bool:
     return any("lightbar_box_2d" in v for v in rec.get("vehicles", []))
+
+
+def _invoke_engine(cfg: dict, source: str, out_video: str, out_json: str, device: str, on_progress):
+    """Woła wybrany silnik. Zwraca (rekordy, fps, ostrzeżenie, nazwa silnika, last_run)."""
+    engine_name, process_video = _load_engine(cfg["engine"])
+    opts = {}
+    if engine_name == "pipeline":
+        opts = {"vehicle_model": cfg["vehicle_path"], "lightbar_model": cfg["lightbar_path"],
+                "vehicle_conf": cfg["vehicle_conf"], "lightbar_conf": cfg["lightbar_conf"],
+                "tryb": cfg["tryb"], "alarm_z_belki": cfg["alarm_z_belki"]}
+    if hasattr(process_video, "last_run"):
+        process_video.last_run = {}
+    (records, fps), warning = _call_engine(
+        process_video, (source, out_video, out_json, device, on_progress), opts)
+    return records, float(fps), warning, engine_name, dict(getattr(process_video, "last_run", None) or {})
 
 
 def _run_analysis(source: str, device: str, upload, cfg: dict) -> None:
@@ -168,19 +224,10 @@ def _run_analysis(source: str, device: str, upload, cfg: dict) -> None:
         out_json = str(workdir / "wynik.json")
         progress = st.progress(0.0, text="Uruchamianie modelu")
         try:
-            engine_name, process_video = _load_engine(cfg["engine"])
-            opts = {}
-            if engine_name == "pipeline":
-                opts = {"vehicle_model": cfg["vehicle_path"], "lightbar_model": cfg["lightbar_path"],
-                        "vehicle_conf": cfg["vehicle_conf"], "lightbar_conf": cfg["lightbar_conf"],
-                        "tryb": cfg["tryb"], "alarm_z_belki": cfg["alarm_z_belki"]}
-            (records, fps), warning = _call_engine(
-                process_video,
-                (source, out_video, out_json, device,
-                 lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
-                                             text=f"Analiza: {int(float(p) * 100)}%")),
-                opts,
-            )
+            records, fps, warning, engine_name, last_run = _invoke_engine(
+                cfg, source, out_video, out_json, device,
+                lambda p: progress.progress(min(max(float(p), 0.0), 1.0),
+                                            text=f"Analiza: {int(float(p) * 100)}%"))
             video_bytes = Path(out_video).read_bytes()
             json_bytes = Path(out_json).read_bytes()
             video_fps = _video_fps(out_video)
@@ -223,6 +270,9 @@ def _run_analysis(source: str, device: str, upload, cfg: dict) -> None:
         "engine": engine_name,
         "device": device,
         "source_name": source_name,
+        "last_run": last_run,
+        "id": f"{datetime.now().timestamp():.6f}",
+        "alarm_z_belki": cfg["alarm_z_belki"],
     }
     st.session_state["alarm_pending"] = True
 
@@ -268,7 +318,8 @@ with st.sidebar:
     alarm_belka = st.toggle(
         "Alarm z detekcji belki (bez potwierdzenia migania)", value=True,
         disabled=kuba, help="Wyłączone: silnik Kuby ma własną regułę alarmu." if kuba else
-        "Włączone: sama wykryta belka daje alarm. Wyłączone: alarm wymaga potwierdzenia migania.")
+        "Włączone (domyślnie): sama wykryta belka świetlna daje alarm. Wyłączone: alarm tylko z migania "
+        "(definicja z kartki zadania), czyli wymaga potwierdzenia migania.")
     l_path = None if (kuba or coco) else LIGHTBAR_MODELS[l_name]
     missing = [n for n, rel in (("modelu pojazdów", vm["path"]), ("modelu belki", l_path))
                if not _exists(rel)]
@@ -386,6 +437,137 @@ def _history_table() -> None:
         st.session_state["history"] = []
         st.rerun()
 
+
+# --- Test zbiorczy ---
+def _ocena(oczekiwane: str, alarmy: int, ttal_s: float | None) -> str:
+    if oczekiwane == "nieznane":
+        return "bez oceny"
+    if oczekiwane == "brak_sluzb":
+        return "fałszywy alarm" if alarmy else "OK"
+    if ttal_s is None:
+        return "brak"
+    return "OK" if ttal_s <= PROG_TTAL_S else "późno"
+
+
+def _mean_box_width(records: list[dict], frame_w: int) -> float | None:
+    widths = [(v["box_2d"][2] - v["box_2d"][0]) / frame_w for r in records
+              for v in r.get("vehicles", []) if v.get("box_2d") and frame_w > 0]
+    return float(np.mean(widths)) if widths else None
+
+
+def _batch_row(film: str, records: list[dict], fps: float, src_path: str, kuba: bool) -> dict:
+    alarm_idx = [i for i, r in enumerate(records) if r.get("emergency_active")]
+    cap = cv2.VideoCapture(src_path)
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    finally:
+        cap.release()
+    ttal = alarm_idx[0] / src_fps if alarm_idx and src_fps > 0 else None
+    exp_key = OCZEKIWANIA.get(film, DOMYSLNE_OCZEKIWANIE)
+    n = len(records)
+    row = {
+        "Film": film, "Klatki": n, "Klatki z alarmem": len(alarm_idx),
+        "% alarmu": round(100.0 * len(alarm_idx) / n, 1) if n else 0.0,
+        "Pierwszy alarm (klatka)": alarm_idx[0] if alarm_idx else None,
+        "Pierwszy alarm (s, TTAL)": round(ttal, 2) if ttal is not None else None,
+        "Klatki z belką": sum(1 for r in records if _has_lightbar(r)),
+        "FPS": round(fps, 2), "Oczekiwane": OCZEKIWANIA_ETYKIETY[exp_key],
+        "Ocena": _ocena(exp_key, len(alarm_idx), ttal),
+    }
+    if kuba:
+        w = _mean_box_width(records, frame_w)
+        row["Śr. szerokość box_2d / kadr"] = round(w, 3) if w is not None else None
+    return row
+
+
+def _run_batch(batch_films: list[str], device: str, cfg: dict) -> None:
+    """Uruchamia bieżące ustawienia na wszystkich filmach po kolei. Wideo ląduje w katalogu
+    tymczasowym (silnik zawsze zapisuje MP4) i jest usuwane po każdym filmie."""
+    rows, warning, last_run = [], None, {}
+    kuba = cfg["engine"] == "intel_pipeline"
+    n = len(batch_films)
+    bar = st.progress(0.0, text=f"Film 1 z {n}")
+    for k, film in enumerate(batch_films, start=1):
+        label = f"Film {k} z {n}: {film}"
+        bar.progress((k - 1) / n, text=label)
+        src = str(FILMS_DIR / film)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pojazdy_zb_") as tmp:
+                records, fps, warning, _, last_run = _invoke_engine(
+                    cfg, src, str(Path(tmp) / "wynik.mp4"), str(Path(tmp) / "wynik.json"), device,
+                    lambda p, k=k, label=label: bar.progress(
+                        min(((k - 1) + min(max(float(p), 0.0), 1.0)) / n, 1.0),
+                        text=f"{label} ({int(float(p) * 100)}%)"))
+            rows.append(_batch_row(film, records, fps, src, kuba))
+        except Exception as exc:
+            st.error(f"{film}: analiza nie powiodła się: {type(exc).__name__}: {str(exc)[:200]}")
+            rows.append({"Film": film, "Ocena": "błąd"})
+    bar.empty()
+    ok_rows = [r for r in rows if r.get("Klatki")]
+    ttals = [r["Pierwszy alarm (s, TTAL)"] for r in ok_rows if r.get("Pierwszy alarm (s, TTAL)") is not None
+             and r["Oczekiwane"] != "brak służb"]
+    summary = {
+        "OK": sum(r["Ocena"] == "OK" for r in rows), "późno": sum(r["Ocena"] == "późno" for r in rows),
+        "brak": sum(r["Ocena"] == "brak" for r in rows),
+        "fałszywy alarm": sum(r["Ocena"] == "fałszywy alarm" for r in rows),
+        "mediana TTAL": float(np.median(ttals)) if ttals else None,
+        "średni FPS": float(np.mean([r["FPS"] for r in ok_rows])) if ok_rows else None,
+    }
+    st.session_state["batch"] = {
+        "rows": rows, "summary": summary, "warning": warning, "last_run": last_run, "device": device,
+        "alarm_z_belki": cfg["alarm_z_belki"],
+        "stem": "__".join(["wszystkie-filmy", _slug(cfg["vehicle_label"]), _slug(cfg["lightbar_label"]),
+                           _slug(device), f"p{cfg['vehicle_conf']:.2f}".replace(".", "")]),
+        "opis": f"{cfg['vehicle_label']}, belka: {cfg['lightbar_label']}, {device}, "
+                f"próg pojazdów {cfg['vehicle_conf']:.2f}, alarm z belki: {_alarm_belki_txt(cfg['alarm_z_belki'])}",
+    }
+    st.session_state.setdefault("history", []).append({
+        "film": "wszystkie filmy", "model_pojazdow": cfg["vehicle_label"], "model_belki": cfg["lightbar_label"],
+        "prog_pojazdow": cfg["vehicle_conf"], "prog_belki": cfg["lightbar_conf"],
+        "alarm_z_belki": cfg["alarm_z_belki"], "urzadzenie": device,
+        "fps": round(summary["średni FPS"] or 0.0, 2), "klatki": int(sum(r.get("Klatki", 0) for r in rows)),
+        "klatki_z_alarmem": int(sum(r.get("Klatki z alarmem", 0) for r in rows)),
+        "pierwsza_klatka_alarmu": None,
+        "klatki_z_belka": int(sum(r.get("Klatki z belką", 0) for r in rows)),
+    })
+
+
+def _alarm_belki_txt(value) -> str:
+    return "nie dotyczy" if value is None else ("włączony" if value else "wyłączony (alarm tylko z migania)")
+
+
+def _batch_section() -> None:
+    st.subheader("Test zbiorczy: wszystkie filmy")
+    batch_films = _list_films(str(FILMS_DIR))
+    st.write(f"Bieżące ustawienia z panelu bocznego, po kolei na wszystkich filmach z katalogu "
+             f"{FILMS_DIR} ({len(batch_films)} plików). Wideo wynikowe nie jest zachowywane. "
+             "Oczekiwania: 1.mp4 i 2.mp4 bez służb (alarm = fałszywy alarm), reszta ze służbą na sygnale "
+             f"od początku (pierwszy alarm do {PROG_TTAL_S} s = OK).")
+    if st.button("Uruchom test na wszystkich filmach", disabled=not batch_films or bool(missing)):
+        _run_batch(batch_films, device, cfg)
+    b = st.session_state.get("batch")
+    if not b:
+        return
+    st.caption(f"Ostatni test zbiorczy: {b['opis']}.")
+    if b.get("warning"):
+        st.warning(b["warning"])
+    sm = b["summary"]
+    cols = st.columns(6)
+    cols[0].metric("OK", sm["OK"])
+    cols[1].metric("Późno", sm["późno"])
+    cols[2].metric("Brak alarmu", sm["brak"])
+    cols[3].metric("Fałszywy alarm", sm["fałszywy alarm"])
+    cols[4].metric("Mediana TTAL", f"{sm['mediana TTAL']:.2f} s" if sm["mediana TTAL"] is not None else "brak")
+    cols[5].metric("Średni FPS", f"{sm['średni FPS']:.1f}" if sm["średni FPS"] is not None else "brak")
+    df = pd.DataFrame(b["rows"])
+    st.dataframe(df, hide_index=True, width="stretch")
+    st.caption("TTAL: czas od początku filmu do pierwszego alarmu. Mediana liczona dla filmów ze służbą. "
+               "FPS: cały potok (wczytanie, detekcja, zapis wideo), nie napis na wideo.")
+    st.download_button("Pobierz tabelę (CSV)", df.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"{b['stem']}.csv", mime="text/csv")
+
+
 # --- Stan pusty ---
 if result is None:
     st.subheader("Jak zacząć")
@@ -396,6 +578,7 @@ if result is None:
         "Wgrywany plik może mieć najwyżej 200 MB (domyślny limit Streamlit). "
         "Dłuższe nagrania podaj jako ścieżkę lokalną. Nagranie nie opuszcza komputera."
     )
+    _batch_section()
     _history_table()
     st.stop()
 
@@ -429,7 +612,16 @@ if result.get("warning"):
 
 backend = records[0].get("backend")
 st_ = result["settings"]
-details = (f"Plik: {result['source_name']}. Silnik: {result['engine']}. Urządzenie: {result['device']}. "
+last_run = result.get("last_run") or {}
+pipeline_fps = last_run.get("avg_fps", fps)
+used_device = last_run.get("device")
+dev_txt = result["device"]
+if used_device and str(used_device).upper() != str(result["device"]).upper():
+    dev_txt = f"{result['device']} (wybrane), użyte: {used_device}"
+elif used_device:
+    dev_txt = f"{result['device']} (użyte: {used_device})"
+details = (f"Plik: {result['source_name']}. Silnik: {result['engine']}. Urządzenie: {dev_txt}. "
+           f"Alarm z detekcji belki: {_alarm_belki_txt(result.get('alarm_z_belki'))}. "
            f"Model pojazdów: {st_['model_pojazdow']} (próg {st_['prog_pojazdow']:.2f}). "
            f"Model belki: {st_['model_belki']} (próg {st_['prog_belki']:.2f}).")
 if backend:
@@ -437,7 +629,10 @@ if backend:
 st.caption(details)
 
 row1 = st.columns(3)
-row1[0].metric("Średni FPS potoku", f"{fps:.1f}")
+row1[0].metric("Średni FPS potoku", f"{float(pipeline_fps):.1f}",
+               help="Klatki podzielone przez czas całego przetwarzania: start modelu, detekcja, "
+                    "rysowanie i zapis wideo. Napis FPS na wideo to średnia krocząca samej pętli "
+                    "klatek, więc zwykle jest wyższy.")
 row1[1].metric("Czas na klatkę (z FPS)", f"{frame_ms:.0f} ms")
 row1[2].metric("Klatki z alarmem", f"{active} / {total}")
 row2 = st.columns(3)
@@ -465,6 +660,20 @@ with col_json:
             st.write("W klatce jest współrzędna belki świetlnej (`lightbar_box_2d`).")
     else:
         st.info(f"Klatka {number}: brak alarmu.")
+    preview = _frame_preview(result["id"], number, result["video"], cur)
+    if preview:
+        n_veh = len(cur.get("vehicles", []))
+        alt_txt = html.escape(
+            f"Klatka {number} z wyniku analizy: {n_veh} wykrytych pojazdów z ramkami, "
+            f"{'alarm' if cur.get('emergency_active') else 'brak alarmu'}"
+            f"{', z ramką belki świetlnej' if _has_lightbar(cur) else ''}")
+        b64 = base64.b64encode(preview).decode()
+        st.html(f'<figure style="margin:0"><img src="data:image/jpeg;base64,{b64}" alt="{alt_txt}" '
+                f'style="max-width:100%;height:auto">'
+                f'<figcaption style="font-size:0.875rem">Klatka {number}. Ramka pojazdu: czerwona przy '
+                f'alarmie, niebieska bez alarmu; ramka belki: żółta.</figcaption></figure>')
+    else:
+        st.caption("Nie udało się odczytać tej klatki z wideo wynikowego.")
     st.json({"emergency_active": cur.get("emergency_active", False),
              "vehicles": cur.get("vehicles", [])})
     st.download_button("Pobierz JSON dla wszystkich klatek", result["json"],
@@ -513,4 +722,5 @@ with c2:
                       f"maksimum {max(cols['Maks. pewność detekcji (0–1)'], default=0):.2f}.")))
     st.altair_chart(conf_chart, width="stretch")
 
+_batch_section()
 _history_table()

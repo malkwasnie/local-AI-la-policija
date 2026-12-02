@@ -9,3 +9,6 @@ headingFontSizes = ["1.75rem", "1.5rem", "1.25rem"]
 
 [server]
 maxUploadSize = 200
+
+[client]
+toolbarMode = "viewer"
