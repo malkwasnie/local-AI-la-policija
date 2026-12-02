@@ -13,7 +13,7 @@ Plik `intel_pipeline.py`, funkcja `process_video`. Kroki dla każdej klatki:
 3. Śledzenie KLT (Lucas–Kanade) między detekcjami. Dla każdego pojazdu silnik wybiera do 40 punktów charakterystycznych i przesuwa ramkę o medianę przesunięcia punktów. Nowa detekcja z IoU co najmniej 0,25 względem przewidzianej ramki jest uśredniana z przewidywaniem (0,65 detekcja, 0,35 przewidywanie). Ścieżka bez nowej detekcji żyje 0,35 s (rysowana tylko, gdy przepływ jest poprawny) i jest usuwana po 0,65 s. Ramki większe niż 60% kadru są pomijane. Klasa ścieżki pochodzi z głosowania: każda detekcja dodaje swoją pewność do sumy swojej klasy, a obecna klasa ścieżki liczy się z mnożnikiem 1,25.
 4. ROI belki. Model belki działa na tym samym widoku co pojazdy (`LIGHTBAR_MODE=kadr`, tylko gdy w widoku jest pojazd służb) albo na wycinkach maksymalnie 3 pojazdów (`wycinki`). Gdy model belki (`LIGHTBAR_MODEL`, klasy `swiatla_wlaczone`, `swiatla_wylaczone`) znajdzie belkę w górnych 65% ramki pojazdu, silnik zapamiętuje jej położenie względem ramki pojazdu. Bez detekcji belki ROI to górne 25% ramki pojazdu (od 20% do 80% szerokości). `ROOF_ROI` ustala, czy takie zgadnięte ROI może dać alarm: `luzny` (domyślnie) na zwykłych progach, `ostry` dopiero przy amplitudzie co najmniej 95 i poziomie górnym co najmniej 175, `brak` nigdy.
 5. Analiza migania w HSV na ROI belki. ROI jest próbkowane do około 32x64 px. Piksele czerwone (odcień do 10 lub od 170) i niebieskie (95–135) o nasyceniu powyżej progu liczą się jako światło; biały odblask (nasycenie poniżej 85, jasność powyżej 235) jest wykluczany. Próg nasycenia wynosi `140 - 100 * czułość`. ROI dzieli się na lewą i prawą połowę, a poziom jasności to średnia z górnych 5% pikseli każdej połowy. Z historii 1,8 s silnik liczy amplitudę (percentyl 90 minus percentyl 15) i narastania sygnału. Próg amplitudy wynosi `55 - 40 * czułość`, a poziom górny musi być co najmniej 80. Okres między narastaniami musi mieścić się w 0,10–1,1 s.
-6. Decyzja. Pojazd jest aktywny, gdy w ostatnich 0,75 s od powtórzonego narastania wykryto miganie. `emergency_active` jest prawdą, gdy aktywny jest co najmniej jeden pojazd. Aktywny pojazd ma czerwoną ramkę. Nieaktywny pojazd służb jest rysowany (zielona ramka) tylko wtedy, gdy model belki wykrył u niego belkę albo gdy jego alarm skończył się mniej niż 0,8 s temu. `DRAW_UNCONFIRMED=1` rysuje wszystkie wykryte pojazdy służb.
+6. Decyzja. Pojazd jest aktywny, gdy w ostatnich 0,75 s od powtórzonego narastania wykryto miganie albo gdy model belki dał u niego klasę `swiatla_wlaczone` co najmniej 3 razy w ostatniej sekundzie. Pojazd, u którego model belki widział `swiatla_wylaczone` i ani razu `swiatla_wlaczone`, nie dostaje alarmu (`LIGHTBAR_STATE=nigdy`, domyślnie; inne wartości w tabeli zmiennych). `emergency_active` jest prawdą, gdy aktywny jest co najmniej jeden pojazd. Aktywny pojazd ma czerwoną ramkę. Nieaktywny pojazd służb jest rysowany (zielona ramka) tylko wtedy, gdy model belki wykrył u niego belkę albo gdy jego alarm skończył się mniej niż 0,8 s temu. `DRAW_UNCONFIRMED=1` rysuje wszystkie wykryte pojazdy służb.
 7. Wyjście: MP4 z ramkami i napisem FPS oraz JSON (format niżej).
 
 Pomiar i pamięć podręczna:
@@ -330,11 +330,96 @@ Wnioski:
 1. Silnik zostawia tylko klasy `policja`, `straz_pozarna` i `pogotowie`; ramki `zwykly` i `inne_sluzby` są odrzucane. Każda narysowana ramka ma więc etykietę służb, a zwykły samochód albo obiekt przy drodze pojawia się na obrazie wtedy, gdy model pojazdów pomyli klasę. W diagnostyce klatek (model Legion n640, pełny kadr, co 10. klatka, segmenty `negatyw`, pewność ≥ 0,44) klasę służb dostało 10 z 39 ramek: `policja` 5, `pogotowie` 4, `straz_pozarna` 1.
 2. Przed zmianą każda taka ramka była rysowana na zielono z napisem „(nie miga)”. Po zmianie do narysowania potrzebna jest belka z modelu albo alarm.
 3. Alarm prawie zawsze idzie przez belkę wykrytą modelem (3366 z 3368 klatek), więc zaostrzanie progów dla zgadniętego dachu nie zmienia liczby klatek z alarmem w `negatyw` (37 przy `luzny`, `ostry` i `brak`).
-4. 37 klatek z alarmem w `negatyw` pochodzi z pojazdów, u których model belki znalazł belkę, a analiza HSV znalazła miganie w jej ROI. Silnik nie używa klasy belki (`swiatla_wlaczone` albo `swiatla_wylaczone`); wariant, który wymaga `swiatla_wlaczone`, nie był mierzony.
+4. 37 klatek z alarmem w `negatyw` pochodzi z pojazdów, u których model belki znalazł belkę, a analiza HSV znalazła miganie w jej ROI. W chwili tego pomiaru silnik nie używał klasy belki (`swiatla_wlaczone` albo `swiatla_wylaczone`). Zmienił to `LIGHTBAR_STATE`, opisany w następnej podsekcji: z ustawieniem domyślnym zostaje 10 klatek.
+
+### Klasa z modelu belki (`LIGHTBAR_STATE`)
+
+Zgłoszenie: w filmie `5s` radiowóz z włączonymi światłami nie miał alarmu na początku filmu, a alarm dostawało białe auto po prawej.
+
+Ślad klatka po klatce (film `5s`, 495 klatek, NPU, silnik sprzed zmiany):
+
+| Pojazd | Miganie w analizie HSV | Klasa z modelu belki |
+|---|---|---|
+| Radiowóz przy lewej krawędzi (`policja`, pewność 0,89) | klatki 20–71 i 131–136 | `swiatla_wlaczone` w ostatniej sekundzie dla klatek 0–154, potem tylko `swiatla_wylaczone` |
+| Białe auto po prawej (`policja`, pewność 0,60) | klatki 18–138 i 327–344 | ani razu `swiatla_wlaczone`; `swiatla_wylaczone` w klatkach 8–42 |
+
+Przyczyna: o alarmie decydowała wyłącznie analiza HSV, a klasa z modelu belki była pomijana. HSV widziało miganie radiowozu tylko w części klatek, a na dachu białego auta widziało je przez 4 s.
+
+`LIGHTBAR_STATE` ustala, jak silnik używa klasy belki. Model belki działa na klatkach z detekcją (co 2. klatka), więc „ostatnia sekunda” to do 15 detekcji.
+
+| Wartość | Reguła alarmu dla pojazdu |
+|---|---|
+| `ignoruj` | tylko miganie z HSV (zachowanie sprzed zmiany) |
+| `blokuj` | miganie z HSV; bez alarmu, gdy ostatnia klasa belki to `swiatla_wylaczone` i w ostatniej sekundzie nie było `swiatla_wlaczone` |
+| `wymagaj` | miganie z HSV i co najmniej jedna detekcja `swiatla_wlaczone` w ostatniej sekundzie |
+| `model` | blokada jak w `blokuj`; alarm z HSV albo z 3 detekcji `swiatla_wlaczone` w ostatniej sekundzie |
+| `dodaj` | alarm z HSV albo z 3 detekcji `swiatla_wlaczone` w ostatniej sekundzie, bez blokady |
+| `nigdy` (domyślnie) | jak `dodaj`; bez alarmu dla ścieżki, u której model widział `swiatla_wylaczone` i ani razu `swiatla_wlaczone` |
+
+Pomiar na 24 filmach zespołu, NPU, 2026-12-02:
+
+| Wariant | Klatki z alarmem w segmentach `sluzby` | Filmy z alarmem | Mediana opóźnienia alarmu (klatki) | Alarm w ciągu 15 klatek (0,5 s) | Klatki z alarmem w segmentach `negatyw` | Filmy `negatyw` z alarmem | FPS łącznie / najwolniejszy film | ms na klatkę z detekcją |
+|---|---|---|---|---|---|---|---|---|
+| `n640-zoom-NPU` | 3263 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 36.6 / 29.3 | 42.6 |
+| `belka-blokuj-NPU` | 2958 / 4312 | 21/21 | 17 | 9 | 0 / 1273 | 0/3 | 13.7 / 9.5 | 134.1 |
+| `belka-wymagaj-NPU` | 2928 / 4312 | 21/21 | 17 | 9 | 0 / 1273 | 0/3 | 13.7 / 9.4 | 134.5 |
+| `belka-model-NPU` | 3154 / 4312 | 21/21 | 14 | 12 | 10 / 1273 | 1/3 | 13.7 / 9.4 | 134.7 |
+| `belka-dodaj-NPU` | 3409 / 4312 | 21/21 | 14 | 12 | 47 / 1273 | 3/3 | 25.6 / 20.8 | 65.5 |
+| `n640-zoom-nigdy-NPU` | 3294 / 4312 | 21/21 | 14 | 12 | 10 / 1273 | 1/3 | 34.3 / 24.7 | 46.7 |
+| `dlstreamer-n640-NPU` | 2739 / 4312 | 21/21 | 16 | 10 | 0 / 1273 | 0/3 | 24.6 / 12.4 | - |
+| `dlstreamer-n640-nigdy-NPU` | 3035 / 4312 | 21/21 | 6 | 15 | 13 / 1273 | 1/3 | 26.1 / 10.4 | - |
+
+`n640-zoom-NPU` to silnik sprzed zmiany, równy `LIGHTBAR_STATE=ignoruj`. `n640-zoom-nigdy-NPU` i `dlstreamer-n640-nigdy-NPU` to ustawienia domyślne po zmianie, mierzone pojedynczo. Warianty `belka-blokuj`, `belka-wymagaj` i `belka-model` szły czterema procesami naraz, `belka-dodaj` dwoma, więc ich FPS jest niemiarodajny.
+
+Filmy, w których `nigdy` zmienia wynik silnika OpenVINO (klatki z alarmem w `sluzby` / opóźnienie alarmu w klatkach; „neg.” to klatki z alarmem w `negatyw`):
+
+| Film | `ignoruj` | `nigdy` | Co się zmieniło |
+|---|---|---|---|
+| `5s` | 102 / 18; neg. 18 | 116 / 4; neg. 10 | radiowóz ma alarm w klatkach 4–150; białe auto nie dostaje alarmu (wcześniej klatki 18–138 i 327–344); 10 klatek `negatyw` to klatki 141–150, w których model belki nadal podaje `swiatla_wlaczone` |
+| `1` | neg. 13 | neg. 0 | znikają klatki 260–270 i 272–273 |
+| `2` | neg. 6 | neg. 0 | znikają klatki 353–358 |
+| `najszybsza_w_historii` | 113 / 152 | 186 / 132 | alarm z klasy belki, zanim HSV zobaczy miganie |
+| `24s` | 96 / 17 | 117 / 6 | jak wyżej |
+| `12s` | 183 / 8 | 194 / 4 | jak wyżej |
+| `23s` | 95 / 16 | 105 / 6 | jak wyżej |
+| `8s` | 194 / 24 | 202 / 16 | jak wyżej |
+| `15s` | 260 / 9 | 265 / 4 | jak wyżej |
+| `17s` | 149 / 10 | 151 / 8 | jak wyżej |
+| `4s` | 42 / 21 | 43 / 21 | jak wyżej |
+| `19s` | 139 / 58 | 55 / 109 | strata klatek 58–68, 155–176, 192–222 i 379–398: model belki podaje u tych pojazdów tylko `swiatla_wylaczone` |
+| `13s` | 124 / 6 | 109 / 6 | strata klatek 47–58 i 68–71 |
+| `21s` | 272 / 18 | 262 / 28 | strata klatek 18–27 (daleka karetka) |
+| `11s` | 199 / 9 | 194 / 9 | strata klatek 215–219 |
+
+Suma: 145 klatek zysku i 114 klatek straty w `sluzby`, 27 klatek mniej w `negatyw`.
+
+![Film 5s, klatki 12, 70, 124 i 336: silnik sprzed zmiany i z LIGHTBAR_STATE=nigdy](docs/belka-5s-przed-po.jpg)
+
+Macierz pomyłek decyzji `emergency_active` na poziomie klatki. Stan faktyczny to etykieta segmentu z `docs/pomiar-intel/segmenty-zespol.csv`: 4312 klatek `sluzby` w 21 filmach i 1273 klatki `negatyw` w 3 filmach; 318 klatek poza segmentami nie wchodzi do macierzy.
+
+![Macierz pomyłek decyzji alarmu: silnik sprzed zmiany, ustawienia domyślne i tryb DL Streamer](docs/wykres-macierz-pomylek.png)
+
+| Wariant | Alarm w `sluzby` (TP) | Brak alarmu w `sluzby` (FN) | Alarm w `negatyw` (FP) | Brak alarmu w `negatyw` (TN) | Czułość | Precyzja | F1 |
+|---|---|---|---|---|---|---|---|
+| OpenVINO, `ignoruj` (przed zmianą) | 3263 | 1049 | 37 | 1236 | 75,7% | 98,9% | 0,857 |
+| OpenVINO, `nigdy` (domyślne) | 3294 | 1018 | 10 | 1263 | 76,4% | 99,7% | 0,865 |
+| DL Streamer, `nigdy` | 3035 | 1277 | 13 | 1260 | 70,4% | 99,6% | 0,825 |
+
+Macierzy pomyłek klas dla modeli Legion (pojazdy i belka) nie ma w repo; powstają przy treningu na komputerze Legion. `models/plots/confusion_matrix.png` dotyczy starszego modelu YOLO26n 512 px, którego silnik nie używa.
+
+Wybór wartości domyślnej:
+
+- `blokuj` i `wymagaj` usuwają wszystkie alarmy w `negatyw`, ale tracą około 300 klatek w `sluzby` (2958 i 2928 wobec 3263). Model belki podaje `swiatla_wylaczone` także dla belek, które migają; przykład z filmu `21s` niżej.
+- `dodaj` daje najwięcej klatek w `sluzby` (3409), ale zostawia alarm białego auta w `5s` (28 klatek `negatyw` w tym filmie) i alarmy w filmach `1` i `2`.
+- `nigdy` usuwa alarm białego auta i alarmy w filmach `1` i `2`, a traci 114 klatek w czterech filmach, z tego 84 w `19s`.
+
+![Film 21s, klatki 22, 146, 172 i 250: ignoruj i odrzucony wariant model](docs/belka-21s-ignoruj-model.jpg)
+
+Niesprawdzone: czy pojazdy tracące alarm w `19s` mają w tych klatkach włączone światła (etykieta segmentu mówi `sluzby`, pojedyncze klatki tego nie rozstrzygają). `LIGHTBAR_STATE=dodaj` przywraca te alarmy kosztem białego auta w `5s`.
 
 ### Testy po połączeniu
 
-Laptop Intel, NPU, 2026-12-02, kod z tego commitu.
+Laptop Intel, NPU, 2026-12-02. Pierwsza tabela dotyczy commitu `349750d` (połączenie, przed `LIGHTBAR_STATE`), druga ustawień domyślnych po zmianie `LIGHTBAR_STATE`.
 
 | Test | Wynik |
 |---|---|
@@ -346,6 +431,18 @@ Laptop Intel, NPU, 2026-12-02, kod z tego commitu.
 | `DLS_MODE=--docker`, film `15s` | 257 klatek z alarmem, JSON identyczny z trybem bez zmiennej |
 
 Niesprawdzone po połączeniu: tryb DL Streamer i wgranie pliku z przeglądarki na innym komputerze, auto-odtwarzanie klatek i sygnał dźwiękowy w przeglądarce (kod z `9494422` bez zmian), `DLS_MODE=--native` i `--sudo-docker`.
+
+Po zmianie `LIGHTBAR_STATE`:
+
+| Test | Wynik |
+|---|---|
+| 24 filmy, silnik OpenVINO, bez zmiennej `LIGHTBAR_STATE` | 24 pliki JSON identyczne z przebiegiem `LIGHTBAR_STATE=nigdy`; 3294 klatki z alarmem w `sluzby`, 10 w `negatyw`; 34,3 kl./s łącznie |
+| 24 filmy, `LIGHTBAR_STATE=ignoruj` | 24 pliki JSON identyczne bajt po bajcie z wynikiem sprzed zmiany (`n640-zoom-NPU`) |
+| 24 filmy, tryb DL Streamer, bez zmiennej | 3035 klatek z alarmem w `sluzby`, 13 w `negatyw`; 26,1 kl./s łącznie |
+| `scripts/sprawdz_json.py` na obu kompletach | 5903 rekordy w każdym, 0 odstępstw; 3563 i 3195 pojazdów, każdy z `lightbar_box_2d` |
+| `app.py` przez `streamlit.testing`, film `15s`, NPU, z analizą syreny | OpenVINO: 265 z 269 klatek z alarmem, 28,9 kl./s; Intel DL Streamer: 266 z 269, 26,5 kl./s; bez wyjątków |
+
+Niesprawdzone po zmianie `LIGHTBAR_STATE`: aplikacja w przeglądarce (sprawdzona tylko odpowiedź HTTP 200 po restarcie na porcie 8530), urządzenia iGPU i CPU.
 
 Odtworzenie wykresów: `python scripts/wykresy_polaczenia.py`.
 
@@ -384,6 +481,7 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 | `PIPELINE_ZOOM` | `auto` | drugie przejście na wycinku 10–90% szerokości i 15–80% wysokości kadru; `auto` włącza je, gdy wejście modelu pojazdów jest węższe niż 1024 px; `1` / `0` wymusza |
 | `LIGHTBAR_MODE` | `kadr` | `kadr`: belka szukana na tym samym widoku co pojazdy; `wycinki`: belka szukana na wycinkach maksymalnie 3 pojazdów służb (ramka powiększona o 15%) |
 | `ROOF_ROI` | `luzny` | alarm z górnych 25% ramki pojazdu, gdy model nie wykrył belki: `luzny` (zwykłe progi), `ostry` (pierwszy alarm przy amplitudzie ≥ 95 i poziomie górnym ≥ 175), `brak` (bez alarmu z takiego ROI) |
+| `LIGHTBAR_STATE` | `nigdy` | użycie klasy z modelu belki przy decyzji o alarmie: `nigdy`, `dodaj`, `ignoruj`, `blokuj`, `wymagaj`, `model`; reguły i pomiar w podsekcji „Klasa z modelu belki” |
 | `DRAW_UNCONFIRMED` | `0` | `1`: rysuj także pojazdy służb bez belki z modelu i bez alarmu (zachowanie sprzed połączenia z `wersja-z-rana-v2`); nie zmienia JSON |
 | `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer`: detekcja w potoku Intel DL Streamer (te same modele i progi, bez zoomu i bez `LIGHTBAR_MODE=wycinki`); `openvino` i `auto`: silnik OpenVINO. W `app.py` zmienna ustawia tylko początkową pozycję listy „Silnik potoku”; wybór z listy trafia do `process_video` parametrem `backend` |
 | `APP_ADDRESS` | `127.0.0.1` | adres, na którym `start-app.sh` uruchamia Streamlit; `0.0.0.0` udostępnia aplikację w sieci lokalnej |
@@ -392,6 +490,8 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 | `DLS_MODE` | puste | `--native`, `--docker` albo `--sudo-docker`: wymusza sposób uruchomienia DL Streamera w `start-dlstreamer.sh`; puste: skrypt wybiera sam |
 
 ## Wyniki
+
+Pomiary w tej sekcji wykonano przed wprowadzeniem `LIGHTBAR_STATE`, czyli odpowiadają `LIGHTBAR_STATE=ignoruj`. Z ustawieniem domyślnym `nigdy` silnik OpenVINO daje 3294 klatki z alarmem w `sluzby` i 10 w `negatyw` (wcześniej 3263 i 37), a tryb DL Streamer 3035 i 13 (wcześniej 2739 i 0); szczegóły w podsekcji „Klasa z modelu belki”.
 
 Wniosek: model 1280 px (wagi douczone, gałąź `model-yolo11-pojazdy-1280px`) nie nadaje się na domyślny. Klasy służb mają na filmach wynik bliski zera, a te same pojazdy dostają klasę `zwykly`. mAP z README tego modelu (0,920) tego nie pokazuje, bo jest liczony na innym zbiorze niż filmy. Przyczyna po stronie treningu lub zbioru nie została zbadana (nieustalone). Eksport i mapowanie współrzędnych są poprawne: eksporty B i C są zgodne, a ramki leżą na pojazdach.
 
@@ -690,7 +790,8 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `docs/app-siec-wynik.jpg` | zrzut aplikacji otwartej z innego komputera w sieci |
 | `docs/app-polaczone-live.jpg` | zrzut aplikacji po połączeniu z `wersja-z-rana-v2`, w trakcie analizy |
 | `docs/rysowanie-przed-po-film2.jpg`, `docs/rysowanie-przed-po-film21s.jpg` | ta sama klatka wynikowego MP4 przed zmianą rysowania i po niej |
-| `docs/wykres-warianty-wersja-z-rana.png`, `docs/wykres-zmiany-klasy.png` | wykresy z `scripts/wykresy_polaczenia.py` |
+| `docs/wykres-warianty-wersja-z-rana.png`, `docs/wykres-zmiany-klasy.png`, `docs/wykres-macierz-pomylek.png` | wykresy z `scripts/wykresy_polaczenia.py` |
+| `docs/belka-5s-przed-po.jpg`, `docs/belka-21s-ignoruj-model.jpg` | te same klatki wynikowego MP4 dla różnych wartości `LIGHTBAR_STATE` |
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
 | `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
@@ -714,9 +815,10 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | iGPU | działa: 24 z 24 filmów, wynik zbliżony do NPU (3278 wobec 3263 klatek z alarmem w `sluzby`); FPS niemiarodajny (8,8 kl./s przy obciążonym laptopie), tabela urządzeń w sekcji „Pomiar na filmach zespołu” |
 | CPU laptopa Intel | pełny pomiar przerwany, niezmierzone; na CPU działała diagnostyka klatek (laptop) i testy poprawności (MacBook) |
 | `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
-| Tryb Intel DL Streamer (`INTEL_PIPELINE_BACKEND=dlstreamer`) | działa na NPU i CPU: 24 z 24 filmów, 2739 klatek z alarmem wobec 3263 w trybie domyślnym; GPU niezmierzone; uruchamiany w Dockerze, natywna instalacja DL Streamera niesprawdzona |
+| Tryb Intel DL Streamer (`INTEL_PIPELINE_BACKEND=dlstreamer`) | działa na NPU i CPU: 24 z 24 filmów, 3035 klatek z alarmem wobec 3294 w trybie domyślnym (przed `LIGHTBAR_STATE`: 2739 wobec 3263); GPU niezmierzone; uruchamiany w Dockerze, natywna instalacja DL Streamera niesprawdzona |
 | Kontrola formatu JSON z zadania (`scripts/sprawdz_json.py`) | gotowe, 0 odstępstw w 24 filmach |
-| Połączenie z `wersja-z-rana-v2`: głosowanie klasy, rysowanie pojazdów z belką, `ROOF_ROI`, `DLS_MODE`, interfejs `app.py` | gotowe; JSON na 24 filmach identyczny jak przed połączeniem, na obu silnikach |
+| Połączenie z `wersja-z-rana-v2`: głosowanie klasy, rysowanie pojazdów z belką, `ROOF_ROI`, `DLS_MODE`, interfejs `app.py` | gotowe; w commicie `349750d` JSON na 24 filmach identyczny jak przed połączeniem, na obu silnikach |
+| `LIGHTBAR_STATE`: klasa z modelu belki w decyzji o alarmie, domyślnie `nigdy` | gotowe; 6 wartości zmierzonych na 24 filmach (NPU), oba silniki przetestowane z ustawieniem domyślnym; strata 84 klatek alarmu w filmie `19s` niewyjaśniona |
 | Detekcja i potok DL Streamer z `wersja-z-rana-v2` | zmierzone, nieprzeniesione: mniej klatek z alarmem w `sluzby` (2182 i 2455 wobec 3263 i 2739) |
 | `app.py` na laptopie Intel, oba silniki na NPU (przebieg przez `streamlit.testing`, film `15s`, z analizą syreny) | działa bez wyjątków: OpenVINO 260 z 269 klatek z alarmem przy 26,2 kl./s, Intel DL Streamer 257 z 269 przy 23,8 kl./s; kliknięcia w przeglądarce sprawdzone tylko dla silnika OpenVINO (wiersz niżej) |
 | `app.py` otwarta z innego komputera w sieci (`APP_ADDRESS=0.0.0.0`) | działa: film `15s`, `AUTO`, OpenVINO, 260 z 269 klatek z alarmem, 18,0 kl./s; silnik DL Streamer i wgranie pliku przez przeglądarkę z innego komputera niesprawdzone |
@@ -727,13 +829,14 @@ Rozwój i testy poprawności: MacBook Air M1, tylko CPU. Docelowy sprzęt: lapto
 Znane ograniczenia:
 
 - Domyślny ROI dachu (górne 25% ramki pojazdu) sprawia, że `lightbar_box_2d` w JSON bywa oszacowaniem, a nie detekcją. Alarm nie wymaga wtedy detekcji belki.
-- Klasa belki `swiatla_wylaczone` jest traktowana jak `swiatla_wlaczone`.
+- Pojazd, u którego model belki podaje tylko `swiatla_wylaczone`, nie dostaje alarmu, nawet gdy analiza HSV widzi miganie (`LIGHTBAR_STATE=nigdy`). W filmie `19s` zabiera to 84 klatki alarmu i przesuwa pierwszy alarm z klatki 58 na 109.
+- Trzy detekcje `swiatla_wlaczone` w ciągu sekundy dają alarm bez migania w HSV, więc błąd klasy modelu belki przenosi się na alarm.
 - Nieaktywny pojazd służb bez belki wykrytej modelem nie jest rysowany; daleki pojazd pojawia się na obrazie dopiero z alarmem albo po wykryciu belki.
 - Wizualizacja sygnalizacji świetlnej w `app.py` pokazuje stan `emergency_active`; nie steruje żadnym urządzeniem.
 - FPS na ekranie zawiera kompilację modelu, analizę audio i kodowanie x264, więc nie jest czasem samej inferencji; czas inferencji podaje `infer_ms` i `LAST_RUN`.
 - Panel „Telemetria sprzętu (pomiar)” w `app.py` mierzy NPU dla całego systemu (licznik `npu_busy_time_us` sterownika `intel_vpu`), a iGPU tylko dla procesu aplikacji (czas pracy silników GPU z `/proc/self/fdinfo`, sterownik i915). W trybie DL Streamer inferencja idzie w kontenerze, więc iGPU pokaże 0%. Poza Linuksem albo bez tych liczników panel pokazuje „brak pomiaru”.
 - Klasy `inne_sluzby` i `zwykly` są odrzucane przy detekcji; pojazd z inną służbą nie wywoła alarmu.
-- Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 13 klatek w filmie `1`, 18 klatek w `5s` po zgaszeniu belki.
+- Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 10 klatek w `5s` po zgaszeniu belki (klatki 141–150); przed `LIGHTBAR_STATE` było to 13 klatek w filmie `1` i 18 klatek w `5s`.
 - Daleka karetka w `najszybsza_w_historii`: alarm około 5 s po wjeździe w kadr, w każdym wariancie.
 - JSON zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). Tak wymaga zadanie (lista pusta, gdy `emergency_active` jest fałszem), więc wykryty pojazd służb bez migania nie trafia do JSON.
 - Etykiety filmów zespołu są na poziomie segmentów, nie klatek.
@@ -762,6 +865,7 @@ Znane ograniczenia:
 | Klasa ścieżki z głosowania ważonego pewnością zamiast klasy z ostatniej detekcji (z `wersja-z-rana-v2`) | etykieta na obrazie zmieniała się 128 razy na 24 filmach; po zmianie 12 razy |
 | Nieaktywny pojazd służb rysowany tylko z belką z modelu albo do 0,8 s po alarmie (z `wersja-z-rana-v2`), `DRAW_UNCONFIRMED=1` przywraca rysowanie wszystkich | model pojazdów daje klasę służb także zwykłym samochodom i obiektom przy drodze (film `2`: 38 detekcji służb bez pojazdu służb w kadrze) |
 | `ROOF_ROI` (`luzny`, `ostry`, `brak`) i `DLS_MODE` | opcje z `wersja-z-rana-v2`; pomiar nie pokazał zysku z `ostry` ani `brak`, więc domyślne zachowanie się nie zmieniło |
+| `LIGHTBAR_STATE`, domyślnie `nigdy`: alarm także z klasy `swiatla_wlaczone`, bez alarmu dla pojazdu z samą klasą `swiatla_wylaczone` | w filmie `5s` radiowóz z włączonymi światłami miał miganie w HSV tylko w klatkach 20–71 i 131–136, a białe auto obok dostawało alarm w klatkach 18–138; pomiar: 3294 i 10 klatek wobec 3263 i 37, mediana opóźnienia alarmu 14 wobec 17 klatek. `LIGHTBAR_STATE=ignoruj` przywraca poprzednie zachowanie |
 | `app.py` z `wersja-z-rana-v2` (commit `9494422`) z dodaną listą „Silnik potoku” i zmierzoną telemetrią | jeden interfejs dla zespołu; wybór silnika jest potrzebny do pokazania trybu DL Streamer, a telemetria w poprzedniej wersji interfejsu była stałymi liczbami |
 
 ## Dane

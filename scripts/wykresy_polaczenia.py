@@ -4,7 +4,7 @@ Uzycie (z katalogu repo):
   python scripts/wykresy_polaczenia.py
 
 Czyta docs/pomiar-intel/<wariant>/{wyniki.csv,alarmy.csv}, segmenty-zespol.csv i klasy-torow.csv.
-Zapisuje docs/wykres-warianty-wersja-z-rana.png i docs/wykres-zmiany-klasy.png.
+Zapisuje docs/wykres-warianty-wersja-z-rana.png, docs/wykres-zmiany-klasy.png i docs/wykres-macierz-pomylek.png.
 """
 import csv
 import sys
@@ -98,7 +98,50 @@ def zmiany_klasy():
     plt.close(fig)
 
 
+MACIERZE = [
+    ("n640-zoom-NPU", "OpenVINO, LIGHTBAR_STATE=ignoruj\n(przed zmianą)"),
+    ("n640-zoom-nigdy-NPU", "OpenVINO, LIGHTBAR_STATE=nigdy\n(domyślne)"),
+    ("dlstreamer-n640-nigdy-NPU", "DL Streamer, LIGHTBAR_STATE=nigdy"),
+]
+
+
+def macierze():
+    """Macierz pomyłek decyzji alarmu na poziomie klatki: segmenty filmów zespołu wobec emergency_active."""
+    segmenty = wczytaj_segmenty(DANE / "segmenty-zespol.csv")
+    dane = wczytaj(DANE)
+    fig, osie = plt.subplots(1, len(MACIERZE), figsize=(4.3 * len(MACIERZE), 4.3))
+    for ax, (nazwa, tytul) in zip(osie, MACIERZE):
+        p = podsumuj(*dane[nazwa], segmenty)
+        tp, fn = p["alarm_sluzby"], p["klatki_sluzby"] - p["alarm_sluzby"]
+        fp, tn = p["alarm_negatyw"], p["klatki_negatyw"] - p["alarm_negatyw"]
+        komorki = [[tp, fn], [fp, tn]]
+        udzial = [[tp / (tp + fn), fn / (tp + fn)], [fp / (fp + tn), tn / (fp + tn)]]
+        ax.imshow(udzial, cmap="Blues", vmin=0, vmax=1.15)
+        for w in range(2):
+            for k in range(2):
+                ax.text(k, w, f"{komorki[w][k]}\n{udzial[w][k] * 100:.1f}%".replace(".", ","), ha="center", va="center",
+                        fontsize=13, color="white" if udzial[w][k] > .6 else TEKST)
+        f1 = 2 * tp / (2 * tp + fp + fn)
+        ax.set_title(f"{tytul}\nF1 {f1:.3f}, fałszywe alarmy {fp / (fp + tn) * 100:.1f}%".replace(".", ","),
+                     fontsize=10, loc="left", color=TEKST)
+        ax.set_xticks([0, 1], ["alarm", "brak alarmu"])
+        ax.set_yticks([0, 1], ["segment\n„sluzby”", "segment\n„negatyw”"])
+        ax.set_xlabel("decyzja silnika (emergency_active)")
+        ax.tick_params(length=0)
+        for bok in ax.spines.values():
+            bok.set_visible(False)
+        ax.set_xticks([.5], minor=True)
+        ax.set_yticks([.5], minor=True)
+        ax.grid(which="minor", color="white", linewidth=2)
+        ax.tick_params(which="minor", length=0)
+    osie[0].set_ylabel("stan faktyczny (etykieta segmentu)")
+    fig.tight_layout()
+    fig.savefig(REPO / "docs/wykres-macierz-pomylek.png", dpi=150, facecolor="white")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     warianty()
     zmiany_klasy()
-    print("zapisano docs/wykres-warianty-wersja-z-rana.png i docs/wykres-zmiany-klasy.png")
+    macierze()
+    print("zapisano docs/wykres-warianty-wersja-z-rana.png, docs/wykres-zmiany-klasy.png i docs/wykres-macierz-pomylek.png")

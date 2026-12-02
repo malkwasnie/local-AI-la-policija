@@ -9,6 +9,11 @@ Zmienne srodowiskowe sciezki OpenVINO (czytane przy tworzeniu detektora):
                  wycinki (lightbar na wycinkach wokol max. 3 pojazdow sluzb).
 Zmienne obu silnikow (czytane w process_video):
   ROOF_ROI  luzny (domyslnie) | ostry | brak: alarm z gornych 25% ramki pojazdu, gdy model nie wykryl belki.
+  LIGHTBAR_STATE  uzycie klasy z modelu belki (swiatla_wlaczone / swiatla_wylaczone):
+                  nigdy (domyslnie): alarm z migania HSV albo z 3 detekcji swiatla_wlaczone w ostatniej sekundzie;
+                    bez alarmu dla pojazdu, u ktorego model widzial tylko zgaszona belke,
+                  dodaj: jak nigdy, bez tej blokady,  ignoruj: tylko miganie HSV (zachowanie sprzed zmiany),
+                  blokuj | wymagaj | model: warianty z pomiaru, opis w README.
   DRAW_UNCONFIRMED  0 (domyslnie: rysowane sa pojazdy z belka z modelu albo z alarmem) | 1 (wszystkie pojazdy sluzb).
   DLS_MODE  --native | --docker | --sudo-docker: wymusza sposob uruchomienia DL Streamera (domyslnie wybor skryptu).
 Po process_video slownik LAST_RUN opisuje ostatni przebieg (modele, wejscia, czasy inferencji).
@@ -39,6 +44,10 @@ ROOT = Path(__file__).resolve().parent
 LABELS = ["policja", "straz_pozarna", "pogotowie", "lightbar"]
 EMERGENCY_CLASSES = {0, 1, 2}
 LIGHTBAR_CLASS = 3
+LIGHTBAR_OFF_CLASS = 4  # belka, ktora model belki opisal jako swiatla_wylaczone
+LIGHTBAR_CLASSES = {LIGHTBAR_CLASS, LIGHTBAR_OFF_CLASS}
+LIGHTBAR_OFF_NAME = "swiatla_wylaczone"
+LIGHTBAR_STATE_WINDOW = 1.0  # s; okno, w ktorym liczone sa detekcje swiatla_wlaczone
 VEHICLE_CLASS_NAMES = ["policja", "straz_pozarna", "pogotowie"]
 LAST_RUN = {}
 
@@ -131,7 +140,7 @@ def _letterbox(img_bgr, hw):
     return tensor, (ratio, px, py)
 
 
-def _decode(out, thresh, is_vehicle, mapping, offset):
+def _decode(out, thresh, is_vehicle, mapping, offset, off_index=None):
     """Wyjscie [1, 4+nc, N] -> lista (klasa, pewnosc, [x1, y1, x2, y2]) w ukladzie kadru."""
     ratio, px, py = mapping
     ox, oy = offset
@@ -144,7 +153,7 @@ def _decode(out, thresh, is_vehicle, mapping, offset):
     else:
         scores = rows[:, 4:].max(axis=1)
         keep = scores >= thresh
-        labels = None
+        labels = rows[:, 4:].argmax(axis=1)[keep]
     boxes = rows[keep, :4].copy()
     boxes[:, :2] -= boxes[:, 2:] / 2
     confidence = scores[keep]
@@ -154,7 +163,10 @@ def _decode(out, thresh, is_vehicle, mapping, offset):
         coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
         coords = [coords[0] + ox, coords[1] + oy, coords[2] + ox, coords[3] + oy]
         if coords[2] > coords[0] and coords[3] > coords[1]:
-            cls_id = int(labels[i]) if is_vehicle else LIGHTBAR_CLASS
+            if is_vehicle:
+                cls_id = int(labels[i])
+            else:
+                cls_id = LIGHTBAR_OFF_CLASS if int(labels[i]) == off_index else LIGHTBAR_CLASS
             result.append((cls_id, float(confidence[i]), coords))
     return result
 
@@ -201,7 +213,8 @@ def _detector(device, tmp, source, backend=None):
                     if d["label"] in vehicle_ids and d["confidence"] >= v_conf:
                         vehicles.append((vehicle_ids[d["label"]], d["confidence"], box))
                     elif d["label"] in l_names and d["confidence"] >= l_conf:
-                        lights.append((LIGHTBAR_CLASS, d["confidence"], box))
+                        state = LIGHTBAR_OFF_CLASS if d["label"] == LIGHTBAR_OFF_NAME else LIGHTBAR_CLASS
+                        lights.append((state, d["confidence"], box))
                 # jak LIGHTBAR_MODE=kadr: belka liczy sie tylko w klatce z pojazdem sluzb
                 yield vehicles + lights if vehicles else vehicles
         return
@@ -222,9 +235,12 @@ def _detector(device, tmp, source, backend=None):
                                       device, False)
     zoom = {"auto": v_hw[1] < 1024, "1": True, "0": False}[zoom_mode]
 
+    l_names = _read_names(l_xml) or []
+    l_off = l_names.index(LIGHTBAR_OFF_NAME) if LIGHTBAR_OFF_NAME in l_names else None
+
     def _run_lights(crop_bgr, offset):
         tensor, mapping = _letterbox(crop_bgr, l_hw)
-        return _decode(lights(tensor)[lights.output(0)], l_conf, False, mapping, offset)
+        return _decode(lights(tensor)[lights.output(0)], l_conf, False, mapping, offset, l_off)
 
     def _infer_crop(crop_bgr, offset_x, offset_y, is_zoom=False):
         tensor, mapping = _letterbox(crop_bgr, v_hw)
@@ -260,7 +276,7 @@ def _detector(device, tmp, source, backend=None):
 
         # 3. Polaczenie wynikow z widokow i usuniecie duplikatow przez NMS
         final_result = []
-        for cls_group in (EMERGENCY_CLASSES, {LIGHTBAR_CLASS}):
+        for cls_group in (EMERGENCY_CLASSES, LIGHTBAR_CLASSES):
             if lightbar_mode == "wycinki" and LIGHTBAR_CLASS in cls_group:
                 raw_detections.extend(_lightbar_crops(frame, final_result))
             grp = [d for d in raw_detections if d[0] in cls_group]
@@ -345,7 +361,8 @@ def _klt_step(frame, tracks, state):
     return gray
 
 
-def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="luzny", draw_unconfirmed=False):
+def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="luzny", draw_unconfirmed=False,
+              lightbar_state="nigdy"):
     gray = _klt_step(frame, tracks, klt_state)
     observed = boxes is not None
     boxes = boxes or []
@@ -402,7 +419,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="
     # Dopasowanie wykrytego koguta (lightbar) do górnych 65% bryły pojazdu
     lamps = {}
     for cls, score, box in boxes:
-        if cls != LIGHTBAR_CLASS:
+        if cls not in LIGHTBAR_CLASSES:
             continue
         x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         owners = [((c - a) * (d - b), i) for i, (_, _, (a, b, c, d)) in enumerate(cars)
@@ -410,7 +427,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="
         if owners:
             i = min(owners)[1]
             if i not in lamps or score > lamps[i][0]:
-                lamps[i] = score, box
+                lamps[i] = score, box, cls
 
     active = []
     drawings = []
@@ -426,7 +443,13 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="
 
         lamp = lamps.get(i)
         if lamp:
-            _, (l, u, r, v) = lamp
+            _, (l, u, r, v), lamp_cls = lamp
+            s["lb_last"] = lamp_cls
+            if lamp_cls == LIGHTBAR_CLASS:
+                s.setdefault("lb_on_times", deque()).append(t)
+                s["lb_seen_on"] = True
+            else:
+                s["lb_seen_off"] = True
             s["relative"] = [(l - a) / bw, (u - b) / bh, (r - a) / bw, (v - b) / bh]
             s["has_lightbar"] = True
         elif "relative" not in s:
@@ -482,7 +505,26 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="
                     if repeated.size:
                         s["until"] = max(s["until"], float(repeated[-1]) + .75)
 
-        on = lightbar is not None and t <= s["until"]
+        # Klasa belki z modelu: on_times to chwile detekcji swiatla_wlaczone z ostatniej sekundy.
+        # Pojazd jest zablokowany, gdy ostatnia detekcja belki to swiatla_wylaczone i w ostatniej sekundzie nie bylo wlaczonej.
+        on_times = s.get("lb_on_times", ())
+        while on_times and t - on_times[0] > LIGHTBAR_STATE_WINDOW:
+            on_times.popleft()
+        blocked = s.get("lb_last") == LIGHTBAR_OFF_CLASS and not on_times
+        hsv_on = lightbar is not None and t <= s["until"]
+        if lightbar_state == "ignoruj":
+            on = hsv_on
+        elif lightbar_state == "blokuj":
+            on = hsv_on and not blocked
+        elif lightbar_state == "wymagaj":
+            on = hsv_on and bool(on_times)
+        elif lightbar_state == "model":  # blokada + miganie z HSV albo 3 detekcje swiatla_wlaczone w ostatniej sekundzie
+            on = lightbar is not None and not blocked and (hsv_on or len(on_times) >= 3)
+        elif lightbar_state == "dodaj":  # bez blokady: HSV albo 3 detekcje swiatla_wlaczone w ostatniej sekundzie
+            on = lightbar is not None and (hsv_on or len(on_times) >= 3)
+        else:  # "nigdy": jak dodaj, ale bez alarmu dla pojazdu, u ktorego model widzial tylko zgaszona belke
+            never_on = s.get("lb_seen_off", False) and not s.get("lb_seen_on", False)
+            on = lightbar is not None and not never_on and (hsv_on or len(on_times) >= 3)
         if on:
             s["was_confirmed"] = True
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
@@ -536,6 +578,7 @@ def process_video(
     if not 0 <= hsv_sensitivity <= 1:
         raise ValueError("Czułość HSV musi być w zakresie od 0 do 1")
     roof_roi = _env_choice("ROOF_ROI", "luzny", ("luzny", "ostry", "brak"))
+    lightbar_state = _env_choice("LIGHTBAR_STATE", "nigdy", ("nigdy", "dodaj", "ignoruj", "blokuj", "wymagaj", "model"))
     draw_unconfirmed = _env_choice("DRAW_UNCONFIRMED", "0", ("0", "1")) == "1"
     start = time.monotonic()
     records, tracks, klt_state = [], {}, {}
@@ -581,7 +624,7 @@ def process_video(
                     run_info = _detector.dls_info
                     boxes = det
                 records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity,
-                                         roof_roi, draw_unconfirmed))
+                                         roof_roi, draw_unconfirmed, lightbar_state))
                 if measured is not None:
                     records[-1]["infer_ms"] = measured
                 second = int((len(records) - 1) / fps)
@@ -617,7 +660,7 @@ def process_video(
     average = len(records) / (time.monotonic() - start)
     global LAST_RUN
     LAST_RUN = dict(
-        run_info, roof_roi=roof_roi, detection_frames=len(infer_ms), frames=len(records), fps=average,
+        run_info, roof_roi=roof_roi, lightbar_state=lightbar_state, detection_frames=len(infer_ms), frames=len(records), fps=average,
         infer_ms_mean=float(np.mean(infer_ms)) if infer_ms else None,
         infer_ms_p95=float(np.percentile(infer_ms, 95)) if infer_ms else None)
     if progress_callback:
