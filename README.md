@@ -1,6 +1,6 @@
 # local-AI-la-policija
 
-Lokalny system wykrywania pojazdów uprzywilejowanych (policja, straż pożarna, pogotowie) w filmach MP4. Działa bez chmury na OpenVINO (YOLO11 + YOLO26n), projekt hackathonowy BCM 2026. Silnik czyta film, rysuje ramki, zapisuje MP4 z adnotacjami oraz JSON z decyzją `emergency_active` dla każdej klatki.
+Lokalny system wykrywania pojazdów uprzywilejowanych (policja, straż pożarna, pogotowie) w filmach MP4. Działa bez chmury na OpenVINO (dwa modele YOLO11n), opcjonalnie z detekcją w potoku Intel DL Streamer; projekt hackathonowy BCM 2026. Silnik czyta film, rysuje ramki, zapisuje MP4 z adnotacjami oraz JSON z decyzją `emergency_active` dla każdej klatki.
 
 Gałąź `test-jakub-pipeline-v2-1280` wychodzi z `test-jakub-pipeline-v2` (commit `8828b83`). Model 1280 px pochodzi z gałęzi `model-yolo11-pojazdy-1280px` (commit `9ce7d9dd`). Silnik OpenVINO czyta modele i progi ze zmiennych środowiskowych (tabela poniżej; refaktor w commicie `0b186d6`).
 
@@ -49,7 +49,7 @@ VEHICLE_CONF=0.44 PIPELINE_ZOOM=0 \
 ./start-app.sh
 ```
 
-Backend Intel DL Streamer: `INTEL_PIPELINE_BACKEND=dlstreamer` uruchamia `start-dlstreamer.sh` na modelu `models/yolo26n-512px-40ep_openvino_model` (4 klasy, próg 0,25). Zmienne `VEHICLE_MODEL` i `LIGHTBAR_MODEL` nie dotyczą tego backendu. Domyślny model w `start-dlstreamer.sh` (`model-demo_openvino_model/`) nie leży w repo, więc skrypt trzeba wywołać z jawną ścieżką do `.xml`.
+Tryb Intel DL Streamer: `INTEL_PIPELINE_BACKEND=dlstreamer ./start-app.sh` albo wybór „Silnik potoku: Intel DL Streamer” w panelu bocznym. Detekcję obu modeli wykonuje wtedy potok GStreamer z `start-dlstreamer.sh`, a reszta silnika działa bez zmian. Opis, wymagania (DL Streamer w systemie albo Docker) i pomiar: sekcja „Tryb Intel DL Streamer”.
 
 ## Jak przetestować
 
@@ -140,6 +140,115 @@ Plik JSON to lista rekordów, jeden na klatkę wejściową, w kolejności klatek
 
 Wartości w przykładzie są ilustracją formatu, nie wynikiem pomiaru. Pola `strobe_energy`, `siren_active` i `infer_ms` są w rekordach w pamięci (`process_video` zwraca je w liście `records`), ale nie trafiają do pliku.
 
+## Zgodność z wymaganiami zadania
+
+Treść zadania: `docs/zadanie.md` w repo `local-ai-pojazdy-uprzywilejowane` (przepisana z wydruku organizatorów, rozdziały 2 i 3). Stan na 2026-12-02 dla ustawień domyślnych, pomiar na 24 filmach zespołu (5903 klatki) na laptopie Intel.
+
+| Wymaganie | Stan | Dowód |
+|---|---|---|
+| Wejście: ścieżka do pliku MP4 | spełnione | `process_video(input_mp4_path, ...)`; w `app.py` pole ścieżki i wgranie pliku |
+| Wideo z adnotacjami i FPS całego potoku | spełnione | na każdej klatce napis z FPS liczonym jako liczba przetworzonych klatek przez czas od startu `process_video` (z kompilacją modeli, audio i kodowaniem MP4) |
+| JSON z metadanymi dla każdej klatki: `emergency_active`, `vehicles[].confidence`, `vehicles[].box_2d` | spełnione | `scripts/sprawdz_json.py`: 24 pliki, 5903 rekordy na 5903 klatki, 3683 pojazdy, 0 odstępstw |
+| `vehicles` zawiera tylko aktywne pojazdy uprzywilejowane i jest puste, gdy `emergency_active` jest fałszem | spełnione | ta sama kontrola: 0 klatek z alarmem bez pojazdu i 0 klatek z pojazdem bez alarmu |
+| Inferencja lokalnie na sprzęcie Intela, bez chmury | spełnione | NPU: 24 filmy, 36,6 kl./s całego potoku; iGPU: 24 filmy; kod nie wysyła danych poza komputer |
+| Cel dodatkowy: `lightbar_box_2d` dla każdego pojazdu | spełnione co do formatu | pole ma 3683 z 3683 pojazdów; gdy model belki nie da detekcji, ramka jest oszacowaniem (górne 25% ramki pojazdu) |
+| Bonus: cała inferencja przez OpenVINO | spełnione | oba modele YOLO11n działają przez `openvino.Core`; wykrywanie syreny to FFT i 7 najbliższych sąsiadów w `numpy`, bez sieci neuronowej |
+| Bonus: potok zbudowany na Intel DL Streamer | tryb opcjonalny, nie domyślny | `INTEL_PIPELINE_BACKEND=dlstreamer`: dekodowanie i detekcja obu modeli w potoku GStreamer (`gvadetect`); 24 z 24 filmów na NPU i CPU, 2739 klatek z alarmem wobec 3263 w trybie domyślnym, 24,6 wobec 36,6 kl./s (sekcja „Tryb Intel DL Streamer”) |
+
+Kontrola formatu przed oddaniem wyniku:
+
+```bash
+python scripts/sprawdz_json.py output_metadata.json
+```
+
+Argumentem jest plik JSON albo katalog z plikami `*.json`. Skrypt wypisuje liczbę klatek, pojazdów i odstępstw; kod wyjścia 1 oznacza co najmniej jedno odstępstwo.
+
+## Tryb Intel DL Streamer
+
+`INTEL_PIPELINE_BACKEND=dlstreamer` (albo „Silnik potoku: Intel DL Streamer” w panelu bocznym `app.py`) przenosi detekcję do potoku GStreamer z elementami Intel DL Streamer. Tryb jest opcjonalny; domyślnie działa silnik OpenVINO.
+
+Potok z `start-dlstreamer.sh`:
+
+```
+filesrc ! qtdemux ! decodebin ! videoconvert ! video/x-raw,format=BGR
+  ! gvadetect model=<pojazdy.xml> device=<CPU|GPU|NPU> threshold=0.1
+  ! gvadetect model=<belka.xml>   device=<CPU|GPU|NPU> threshold=0.1
+  ! gvatrack ! gvametaconvert add-empty-results=true
+  ! gvametapublish method=file file-format=json-lines ! gvafpscounter ! fakesink
+```
+
+| Krok | Gdzie | Co robi |
+|---|---|---|
+| Dekodowanie i detekcja obu modeli | GStreamer + DL Streamer (`gvadetect`, inferencja OpenVINO) | cały film, każda klatka, wynik w pliku JSON Lines (jedna linia na klatkę) |
+| Mapowanie klas i progi | `intel_pipeline.py`, `_detector` | klasy po nazwie etykiety (`policja`, `straz_pozarna`, `pogotowie`; etykiety belki z `metadata.yaml`), progi `VEHICLE_CONF` i `LIGHTBAR_CONF` (nie niższe niż 0,1) |
+| Śledzenie KLT, analiza migania HSV, adnotacje, MP4 i JSON | `intel_pipeline.py`, ten sam kod co w trybie OpenVINO | bez zmian |
+
+Modele wybierają te same zmienne co w trybie OpenVINO (`VEHICLE_MODEL`, `LIGHTBAR_MODEL`). `gvadetect` czyta typ modelu i etykiety z pliku `.xml` eksportu Ultralytics, bez pliku `model-proc`. Skrypt używa DL Streamera z systemu; gdy systemowy GStreamer nie ma `gvadetect` (tak jest na laptopie zespołu), uruchamia kontener `intel/dlstreamer:latest` (inny obraz: zmienna `DLS_IMAGE`) i przekazuje do niego `/dev/accel` dla NPU albo `/dev/dri` dla GPU. Wymaga to dostępu użytkownika do Dockera.
+
+Różnice względem trybu domyślnego:
+
+- brak drugiego przejścia na wycinku kadru („zoom”); `PIPELINE_ZOOM`, `VEHICLE_CONF_ZOOM` i `LIGHTBAR_MODE=wycinki` nie działają,
+- detekcja na każdej klatce (tryb domyślny: co druga),
+- cały film przechodzi przez GStreamer przed rysowaniem, więc podgląd na żywo w `app.py` rusza dopiero po zakończeniu detekcji,
+- brak pomiaru czasu inferencji (`infer_ms` puste),
+- urządzenie `AUTO` w kontenerze działa na CPU, bo do kontenera trafia tylko urządzenie wybrane jako NPU albo GPU (film `15s`: 6,9 kl./s i ten sam wynik co na CPU); w tym trybie wybieraj NPU,
+- identyfikatory z `gvatrack` nie są używane; śledzenie robi KLT w Pythonie.
+
+Pomiar na 24 filmach zespołu (laptop Intel, Docker 29.1.3, obraz `intel/dlstreamer:latest` o identyfikatorze `0c7db4a0f014`, 2026-12-02; metoda i etykiety jak w sekcji „Pomiar na filmach zespołu”). Pierwszy wiersz to tryb domyślny dla porównania:
+
+| Wariant | Klatki z alarmem w segmentach `sluzby` | Filmy z alarmem | Mediana opóźnienia alarmu (klatki) | Alarm w ciągu 15 klatek (0,5 s) | Klatki z alarmem w segmentach `negatyw` | Filmy `negatyw` z alarmem | FPS łącznie / najwolniejszy film | ms na klatkę z detekcją |
+|---|---|---|---|---|---|---|---|---|
+| `n640-zoom-NPU` | 3263 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 36.6 / 29.3 | 42.6 |
+| `dlstreamer-n640-NPU` | 2739 / 4312 | 21/21 | 16 | 10 | 0 / 1273 | 0/3 | 24.6 / 12.4 | - |
+| `dlstreamer-n640-CPU` | 2733 / 4312 | 21/21 | 16 | 10 | 19 / 1273 | 1/3 | 9.2 / 5.3 | - |
+| `dlstreamer-legion736-NPU` | 2906 / 4312 | 21/21 | 16 | 9 | 61 / 1273 | 3/3 | 18.2 / 9.7 | - |
+
+Klatki z alarmem w poszczególnych filmach:
+
+| Film | `n640-zoom-NPU` | `dlstreamer-n640-NPU` | `dlstreamer-n640-CPU` | `dlstreamer-legion736-NPU` |
+|---|---|---|---|---|
+| 1 | neg. 13 | neg. 0 | neg. 19 | neg. 42 |
+| 10s | 79 / 14 | 79 / 14 | 79 / 14 | 79 / 14 |
+| 11s | 199 / 9 | 197 / 5 | 197 / 5 | 184 / 12 |
+| 12s | 183 / 8 | 190 / 8 | 190 / 8 | 190 / 8 |
+| 13s | 124 / 6 | 127 / 6 | 127 / 6 | 97 / 16 |
+| 14s | 177 / 8 | 169 / 13 | 169 / 13 | 123 / 13 |
+| 15s | 260 / 9 | 257 / 12 | 257 / 12 | 260 / 9 |
+| 16s | 137 / 18 | 137 / 18 | 137 / 18 | 115 / 27 |
+| 17s | 149 / 10 | 149 / 10 | 149 / 10 | 149 / 10 |
+| 19s | 139 / 58 | 146 / 42 | 136 / 42 | 169 / 93 |
+| 2 | neg. 6 | neg. 0 | neg. 0 | neg. 2 |
+| 20s | 193 / 14 | 174 / 7 | 174 / 7 | 147 / 17 |
+| 21s | 272 / 18 | 144 / 69 | 140 / 62 | 241 / 34 |
+| 23s | 95 / 16 | 95 / 16 | 95 / 16 | 95 / 16 |
+| 24s | 96 / 17 | 72 / 17 | 72 / 17 | 42 / 15 |
+| 3s | 231 / 18 | 75 / 13 | 75 / 13 | 232 / 18 |
+| 4s | 42 / 21 | 5 / 96 | 5 / 96 | 53 / 54 |
+| 5s | 102 / 18; neg. 18 | 45 / 18; neg. 0 | 45 / 18; neg. 0 | 58 / 20; neg. 17 |
+| 6s | 238 / 41 | 167 / 60 | 167 / 60 | 223 / 37 |
+| 7s | 105 / 7 | 80 / 19 | 80 / 19 | 105 / 7 |
+| 8s | 194 / 24 | 208 / 10 | 208 / 10 | 174 / 39 |
+| 9s | 135 / 34 | 122 / 19 | 118 / 19 | 149 / 15 |
+| najszybsza_w_historii | 113 / 152 | 101 / 153 | 113 / 153 | 21 / 157 |
+
+Wnioski z pomiaru:
+
+1. Tryb działa na NPU i CPU: 24 z 24 filmów bez błędu, alarm w 21 z 21 filmów ze służbami, format JSON bez odstępstw (`scripts/sprawdz_json.py`).
+2. Z modelami domyślnymi daje 2739 klatek z alarmem w segmentach `sluzby` wobec 3263 w trybie domyślnym (−16%). Strata jest w filmach z dalekimi pojazdami (`3s`, `21s`, `4s`), które w trybie domyślnym wykrywa przejście „zoom”. W segmentach `negatyw` ten wariant dał na NPU 0 klatek alarmu (tryb domyślny: 37), a na CPU 19 klatek w filmie `1`.
+3. Wagi Legiona w wejściu 736x1280 (`VEHICLE_MODEL=models/pojazdy-legion-n640-736x1280-fp16_openvino_model`) odzyskują dalekie pojazdy (2906 klatek, −11%), ale dają 61 klatek alarmu w segmentach `negatyw` wobec 0 z modelami domyślnymi i tracą w `najszybsza_w_historii`, `13s`, `14s` i `20s`.
+4. FPS całego potoku jest niższy niż w trybie domyślnym (36,6 kl./s): 24,6 kl./s (`dlstreamer-n640-NPU`) i 18,2 kl./s (`dlstreamer-legion736-NPU`). Dopasowanie liniowe czasu filmu do liczby klatek daje stały narzut 3,2 s na film i 28 ms na klatkę; tryb domyślny: 1,2 s i 23 ms. Narzut obejmuje start kontenera i kompilację modeli; udział każdego z nich nie był mierzony.
+5. GPU w tym trybie nie było mierzone.
+
+Decyzja: tryb domyślny zostaje (więcej klatek z alarmem i wyższy FPS). Tryb DL Streamer jest do pokazania wymagania bonusowego: z modelami domyślnymi i urządzeniem NPU, bo ten wariant nie dał alarmu w segmentach `negatyw` i ma najwyższy FPS w tym trybie.
+
+Pomiar trybu na filmach:
+
+```bash
+INTEL_PIPELINE_BACKEND=dlstreamer \
+python scripts/pomiar_filmow.py --filmy /srv/filmy/filmy_flat --wyjscie /tmp/dls \
+  --urzadzenie NPU --etykieta dlstreamer-n640-NPU --bez-syreny
+```
+
 ## Modele w `models/`
 
 Dane z plików `metadata.yaml`. Wszystkie eksporty: format OpenVINO, kształt statyczny, `batch: 1`, bez NMS w grafie (`nms` puste, `end2end: false`). Precyzja wynika z pola `quantize` (16 = FP16, brak = FP32).
@@ -153,7 +262,7 @@ Dane z plików `metadata.yaml`. Wszystkie eksporty: format OpenVINO, kształt st
 | `pojazdy-1280px/best_openvino_model` | YOLO11n | 1280x1280 | FP32 | 5 klas pojazdów | gałąź `model-yolo11-pojazdy-1280px`, eksport 2026-12-02 | porównanie na filmach; odrzucony jako domyślny (Wyniki) |
 | `pojazdy-1280px-736x1280-fp16_openvino_model` | YOLO11n | 736x1280 | FP16 | 5 klas pojazdów | wagi `yolo11-pojazdy-1280px.pt` (1280 px, wagi douczone) | porównanie na filmach; odrzucony jako domyślny (Wyniki) |
 | `pojazdy-legion-n640-736x1280-fp16_openvino_model` | YOLO11n | 736x1280 | FP16 | 5 klas pojazdów | wagi Legiona `pojazdy-legion-n640-20261201.pt` bez treningu, eksport `yolo export format=openvino imgsz=736,1280 quantize=16` (ultralytics 8.4.224) | opcja: `VEHICLE_MODEL=... LIGHTBAR_MODE=wycinki`; nie jest domyślny (Wyniki) |
-| `yolo26n-512px-40ep_openvino_model` | YOLO26n | 512x512 | FP32 | `policja, straz_pozarna, pogotowie, lightbar` | trening 40 epok | backend DL Streamer |
+| `yolo26n-512px-40ep_openvino_model` | YOLO26n | 512x512 | FP32 | `policja, straz_pozarna, pogotowie, lightbar` | trening 40 epok | nieużywany przez silnik (do commita z trybem DL Streamer: model tego backendu) |
 
 W dalszym tekście: „Legion n640” to model domyślny, „1280 px (wagi douczone)” to eksporty z `pojazdy-1280px`, „Legion 736x1280” to eksport wag Legiona bez treningu.
 
@@ -174,7 +283,8 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 | `LIGHTBAR_CONF` | 0.20 | próg belki |
 | `PIPELINE_ZOOM` | `auto` | drugie przejście na wycinku 10–90% szerokości i 15–80% wysokości kadru; `auto` włącza je, gdy wejście modelu pojazdów jest węższe niż 1024 px; `1` / `0` wymusza |
 | `LIGHTBAR_MODE` | `kadr` | `kadr`: belka szukana na tym samym widoku co pojazdy; `wycinki`: belka szukana na wycinkach maksymalnie 3 pojazdów służb (ramka powiększona o 15%) |
-| `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer` wymusza Intel DL Streamer (zostaje na modelu YOLO26n 512, 4 klasy); `openvino` wymusza OpenVINO |
+| `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer`: detekcja w potoku Intel DL Streamer (te same modele i progi, bez zoomu i bez `LIGHTBAR_MODE=wycinki`); `openvino` i `auto`: silnik OpenVINO. Wybór w panelu bocznym `app.py` nadpisuje tę zmienną |
+| `DLS_IMAGE` | `intel/dlstreamer:latest` | obraz Dockera dla `start-dlstreamer.sh`, gdy w systemie nie ma `gvadetect` |
 
 ## Wyniki
 
@@ -463,14 +573,14 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `intel_pipeline.py` | silnik: detekcja, śledzenie KLT, analiza HSV, zapis MP4 i JSON |
 | `siren_audio.py` | wykrywanie syreny w audio, raz na sekundę |
 | `start-app.sh` | tworzy `.venv`, instaluje zależności, uruchamia Streamlit |
-| `start-dlstreamer.sh` | uruchamia pipeline Intel DL Streamer (natywnie albo w Dockerze), zapis JSONL |
+| `start-dlstreamer.sh` | potok Intel DL Streamer (z systemu albo w Dockerze): `gvadetect` dla pojazdów i opcjonalnie dla belki, zapis JSON Lines |
 | `requirements.txt` | pakiety z PyPI |
 | `models/` | modele OpenVINO i wagi (tabela wyżej), `siren_reference.npz`, `plots/` |
 | `models/README.md` | opis modelu YOLO26n 512 px: metryki, trening, wykresy |
 | `models/pojazdy-1280px/` | wagi, eksport, wyniki walidacji i README modelu 1280 px |
 | `models/pojazdy-1280px-736x1280-fp16_openvino_model/`, `models/pojazdy-legion-n640-736x1280-fp16_openvino_model/` | eksporty prostokątne 736x1280 FP16 |
 | `.cache/openvino` | pamięć podręczna skompilowanych modeli (generowana) |
-| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru) |
+| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru), `sprawdz_json.py` (kontrola formatu JSON z zadania) |
 | `docs/dysk-sieciowy.md` | dostęp do wspólnego dysku z danymi |
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
 | `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
@@ -495,6 +605,9 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | iGPU | działa: 24 z 24 filmów, wynik zbliżony do NPU (3278 wobec 3263 klatek z alarmem w `sluzby`); FPS niemiarodajny (8,8 kl./s przy obciążonym laptopie), tabela urządzeń w sekcji „Pomiar na filmach zespołu” |
 | CPU laptopa Intel | pełny pomiar przerwany, niezmierzone; na CPU działała diagnostyka klatek (laptop) i testy poprawności (MacBook) |
 | `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
+| Tryb Intel DL Streamer (`INTEL_PIPELINE_BACKEND=dlstreamer`) | działa na NPU i CPU: 24 z 24 filmów, 2739 klatek z alarmem wobec 3263 w trybie domyślnym; GPU niezmierzone; uruchamiany w Dockerze, natywna instalacja DL Streamera niesprawdzona |
+| Kontrola formatu JSON z zadania (`scripts/sprawdz_json.py`) | gotowe, 0 odstępstw w 24 filmach |
+| `app.py` na laptopie Intel, oba silniki na NPU (przebieg przez `streamlit.testing`, film `15s`, z analizą syreny) | działa bez wyjątków: OpenVINO 260 z 269 klatek z alarmem przy 26,2 kl./s, Intel DL Streamer 257 z 269 przy 23,8 kl./s; kliknięcia w przeglądarce niesprawdzone |
 | Fine-tuning według procedury wyżej | niewykonane |
 
 Rozwój i testy poprawności: MacBook Air M1, tylko CPU. Docelowy sprzęt: laptop Intel Core Ultra 7 165U (CPU, iGPU, NPU), OpenVINO 2026.5.
@@ -510,7 +623,7 @@ Znane ograniczenia:
 - Klasy `inne_sluzby` i `zwykly` są odrzucane przy detekcji; pojazd z inną służbą nie wywoła alarmu.
 - Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 13 klatek w filmie `1`, 18 klatek w `5s` po zgaszeniu belki.
 - Daleka karetka w `najszybsza_w_historii`: alarm około 5 s po wjeździe w kadr, w każdym wariancie.
-- JSON dla jury zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). W 5903 klatkach pomiaru nie ma ani jednej klatki z pojazdem bez `emergency_active`, więc wykryty pojazd służb bez migania nie trafia do JSON.
+- JSON zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). Tak wymaga zadanie (lista pusta, gdy `emergency_active` jest fałszem), więc wykryty pojazd służb bez migania nie trafia do JSON.
 - Etykiety filmów zespołu są na poziomie segmentów, nie klatek.
 - W gałęzi leży katalog `venv/` (Windows) i `output_annotated.mp4`.
 - `start-app.sh` sprawdza tylko import `cv2`, `openvino`, `streamlit`; brak `imageio_ffmpeg`, `psutil` albo `pandas` nie uruchomi doinstalowania zależności.
@@ -530,7 +643,8 @@ Znane ograniczenia:
 | `requirements.txt`: dopisane `imageio-ffmpeg`, `psutil`, `pandas` | importy w `intel_pipeline.py`, `siren_audio.py` i `app.py`; świeża instalacja przez `start-app.sh` kończyła się błędem importu |
 | README przepisany | poprzedni opisywał model YOLO26n 512 px, którego silnik OpenVINO już nie używa |
 | Panel „Telemetria Hardware” w `app.py`: pomiar NPU i iGPU zamiast stałych 78% i 64% | wartości były wpisane w kodzie i nie zależały od pracy sprzętu. Sprawdzone na laptopie Intel (film `11s`, 3 s próbki): spoczynek NPU 0% / iGPU 0%; inferencja na NPU 41% / 0%; na iGPU 0% / 25%; na CPU 0% / 0% |
-| Backend DL Streamer bez zmian | zostaje na YOLO26n 512 px, 4 klasy |
+| Backend DL Streamer przepisany na modele z `VEHICLE_MODEL` i `LIGHTBAR_MODEL` (dwa `gvadetect`, klasy po nazwie etykiety, progi w Pythonie, próg `gvadetect` 0,25 → 0,1) | poprzednia wersja kończyła się wyjątkiem `JSONDecodeError` na pustej ostatniej linii pliku JSON Lines, a jej model YOLO26n 512 px dał 0 detekcji w 269 klatkach filmu `15s`. Tryb domyślny bez zmian: JSON dla `15s` i `7s` na NPU identyczny przed zmianą i po niej (`cmp`) |
+| Wybór silnika (OpenVINO albo Intel DL Streamer) w panelu bocznym `app.py` | tryb DL Streamer da się pokazać z interfejsu bez restartu aplikacji |
 
 ## Dane
 

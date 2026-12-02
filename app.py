@@ -123,6 +123,15 @@ with st.sidebar:
         ["AUTO (NPU + iGPU + CPU)", "NPU", "GPU (iGPU)", "CPU"]
     )
     device_code = device.split(" ")[0]
+    engine = st.selectbox(
+        "Silnik potoku:",
+        ["OpenVINO", "Intel DL Streamer"],
+        index=1 if os.getenv("INTEL_PIPELINE_BACKEND") == "dlstreamer" else 0,
+        help="Intel DL Streamer: detekcja w potoku GStreamer (gvadetect) na wybranym urządzeniu, "
+             "bez drugiego przejścia na wycinku kadru. Wymaga DL Streamera w systemie albo Dockera.",
+    )
+    if engine == "Intel DL Streamer" and device_code == "AUTO":
+        st.caption("W trybie Intel DL Streamer wybierz NPU: przy AUTO detekcja w kontenerze idzie na CPU.")
     detect_siren = st.toggle("Wykrywaj syrenę w audio MP4", value=True)
     sound_enabled = st.toggle("🔊 Sygnał dźwiękowy alarmu", value=True)
     hsv_sens = st.slider("🎛️ Czułość detektora błysków HSV:", 0.0, 1.0, 0.5, 0.05)
@@ -207,7 +216,7 @@ elif local_path:
 
 # --- URUCHOMIENIE POTOKU INTEL AI (STRUMIENIOWANIE REAL-TIME) ---
 if video_path:
-    st.info(f"Gotowy do analizy plik: `{uploaded_file.name if uploaded_file is not None else os.path.basename(video_path)}` | Urządzenie: **{device_code}**")
+    st.info(f"Gotowy do analizy plik: `{uploaded_file.name if uploaded_file is not None else os.path.basename(video_path)}` | Urządzenie: **{device_code}** | Silnik: **{engine}**")
 
     if st.button("▶️ URUCHOM POTOK ANALITYCZNY INTEL AI", type="primary", use_container_width=True):
         progress_bar = st.progress(0.0, text="Kompilacja i uruchamianie modelu w Intel OpenVINO™...")
@@ -244,6 +253,7 @@ if video_path:
         result_dir = tempfile.TemporaryDirectory()
         out_video = os.path.join(result_dir.name, "output_annotated.mp4")
         out_json = os.path.join(result_dir.name, "output_metadata.json")
+        os.environ["INTEL_PIPELINE_BACKEND"] = "dlstreamer" if engine == "Intel DL Streamer" else "openvino"
         try:
             metadata, avg_fps = process_video(
                 input_mp4_path=video_path,

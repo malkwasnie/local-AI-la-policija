@@ -3,18 +3,26 @@ set -eo pipefail
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-  printf '%s\n' 'Użycie: bash start-dlstreamer.sh [--native|--docker|--sudo-docker] [MP4] [model.xml] [wynik.jsonl] [AUTO|CPU|GPU|NPU]'
+  printf '%s\n' 'Użycie: bash start-dlstreamer.sh [--native|--docker|--sudo-docker] [MP4] [model.xml] [wynik.jsonl] [AUTO|CPU|GPU|NPU] [model-belki.xml]'
   exit 0
 fi
 mode=auto
 case "${1:-}" in
   --native|--docker|--sudo-docker) mode=${1#--}; shift ;;
 esac
-[[ $# -le 4 ]] || exit 2
+[[ $# -le 5 ]] || exit 2
 video=$(realpath -e -- "${1:-/srv/filmy/filmy_flat/3s.mp4}")
 model=$(realpath -e -- "${2:-$project/model-demo_openvino_model/pojazdy-lightbar-demo.xml}")
 target=$(realpath -m -- "${3:-$project/detekcje-dlstreamer.jsonl}")
 device=${4:-CPU}
+lightbar=
+if [[ -n ${5:-} ]]; then
+  lightbar=$(realpath -e -- "$5")
+  [[ "$lightbar" == *.xml && -f "${lightbar%.xml}.bin" ]] || {
+    printf 'Model belki wymaga pliku XML i odpowiadającego mu BIN.\n' >&2
+    exit 2
+  }
+fi
 case "$device" in AUTO|CPU|GPU|NPU) ;; *) printf 'Urządzenie musi być CPU, GPU albo NPU.\n' >&2; exit 2;; esac
 [[ -f "$video" && -f "$model" && -f "${model%.xml}.bin" && "$model" == *.xml ]] || {
   printf 'Potrzebne są pliki MP4, XML i odpowiadający mu BIN.\n' >&2
@@ -41,12 +49,17 @@ if [[ "$mode" == native || "$mode" == auto ]]; then
 fi
 
 make_pipeline() {
-  local input=$1 xml=$2 output=$3
+  local input=$1 xml=$2 output=$3 lightbar_xml=${4:-}
+  local second=()
+  if [[ -n "$lightbar_xml" ]]; then
+    second=('!' gvadetect "model=$lightbar_xml" "device=$device" threshold=0.1 model-instance-id=belka)
+  fi
   pipeline=(
     gst-launch-1.0 -e
     filesrc "location=$input" '!' qtdemux name=demux
     demux.video_0 '!' queue '!' decodebin '!' videoconvert '!' video/x-raw,format=BGR
-    '!' gvadetect "model=$xml" "device=$device" threshold=0.25
+    '!' gvadetect "model=$xml" "device=$device" threshold=0.1 model-instance-id=pojazdy
+    "${second[@]}"
     '!' gvatrack
     '!' gvametaconvert add-empty-results=true
     '!' gvametapublish method=file file-format=json-lines "file-path=$output"
@@ -55,7 +68,7 @@ make_pipeline() {
 }
 
 if [[ "$mode" == native ]]; then
-  make_pipeline "$video" "$model" "$target"
+  make_pipeline "$video" "$model" "$target" "$lightbar"
   "${pipeline[@]}"
 else
   docker_cmd=(docker)
@@ -75,11 +88,17 @@ else
     [[ -n "$device_node" ]] || { printf 'Brakuje urządzenia %s.\n' "$device" >&2; exit 1; }
     device_options=(--device "$device_dir" --group-add "$(stat -c '%g' -- "$device_node")")
   fi
-  make_pipeline /input.mp4 "/model/$(basename -- "$model")" "/output/$(basename -- "$target")"
+  lightbar_options=()
+  lightbar_in=
+  if [[ -n "$lightbar" ]]; then
+    lightbar_options=(-v "$(dirname -- "$lightbar"):/model-belka:ro")
+    lightbar_in="/model-belka/$(basename -- "$lightbar")"
+  fi
+  make_pipeline /input.mp4 "/model/$(basename -- "$model")" "/output/$(basename -- "$target")" "$lightbar_in"
   "${docker_cmd[@]}" run --rm --user "$(id -u):$(id -g)" -e XDG_CACHE_HOME=/tmp \
     "${device_options[@]}" \
     -v "$video:/input.mp4:ro" -v "$(dirname -- "$model"):/model:ro" \
-    -v "$(dirname -- "$target"):/output" \
+    -v "$(dirname -- "$target"):/output" "${lightbar_options[@]}" \
     --entrypoint /bin/bash "${DLS_IMAGE:-intel/dlstreamer:latest}" \
     -c 'if [ -r /opt/intel/dlstreamer/scripts/setup_dls_env.sh ]; then source /opt/intel/dlstreamer/scripts/setup_dls_env.sh; fi; exec "$@"' dlstreamer "${pipeline[@]}"
 fi

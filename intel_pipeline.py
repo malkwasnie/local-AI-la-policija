@@ -28,7 +28,6 @@ import openvino as ov
 from siren_audio import siren_seconds
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
 
 # Klasy: 0..2 pojazdy uprzywilejowane (policja, straz_pozarna, pogotowie), 3 lightbar.
 # Modele pojazdow moga miec wiecej klas (np. 1280px: inne_sluzby, zwykly) - uwzgledniane sa tylko 0..2.
@@ -166,19 +165,40 @@ def _detector(device, tmp, source):
     if backend not in {"auto", "dlstreamer", "openvino"}:
         raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
     if backend == "dlstreamer":
+        # Pojazdy i belka: dwa gvadetect na pelnym kadrze; progi i mapowanie klas po nazwie tutaj.
+        v_xml = _resolve_model("VEHICLE_MODEL", "models/pojazdy-legion-n640-20261201_openvino_model")
+        l_xml = _resolve_model("LIGHTBAR_MODEL", "models/lightbar-legion-n640-20261201_openvino_model")
+        v_conf = _env_float("VEHICLE_CONF", .44)
+        l_conf = _env_float("LIGHTBAR_CONF", .20)
+        if min(v_conf, l_conf) < .1:
+            raise ValueError("DL Streamer wykrywa od progu 0.1; VEHICLE_CONF i LIGHTBAR_CONF musza byc >= 0.1")
+        l_names = _read_names(l_xml)
+        if l_names is None:
+            raise FileNotFoundError(f"{l_xml.parent}: brak metadata.yaml, nie znam etykiet belki")
+        vehicle_ids = {name: i for i, name in enumerate(VEHICLE_CLASS_NAMES)}
         path = tmp / "frames.jsonl"
-        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, MODEL,
-                        path, device], check=True)
+        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, v_xml,
+                        path, device, l_xml], check=True)
+        _detector.dls_info = dict(
+            backend="dlstreamer",
+            vehicle_model=str(v_xml.relative_to(ROOT)) if v_xml.is_relative_to(ROOT) else str(v_xml),
+            lightbar_model=str(l_xml.relative_to(ROOT)) if l_xml.is_relative_to(ROOT) else str(l_xml),
+            zoom=False, lightbar_mode="kadr")
         with path.open() as stream:
             for line in stream:
-                boxes = []
+                if not line.strip():
+                    continue
+                vehicles, lights = [], []
                 for item in json.loads(line).get("objects", []):
-                    d = item.get("detection", {})
-                    if "label_id" in d:
-                        x, y = item["x"], item["y"]
-                        boxes.append((d["label_id"], d["confidence"],
-                                      [x, y, x + item["w"], y + item["h"]]))
-                yield boxes
+                    d = item["detection"]
+                    x, y = item["x"], item["y"]
+                    box = [x, y, x + item["w"], y + item["h"]]
+                    if d["label"] in vehicle_ids and d["confidence"] >= v_conf:
+                        vehicles.append((vehicle_ids[d["label"]], d["confidence"], box))
+                    elif d["label"] in l_names and d["confidence"] >= l_conf:
+                        lights.append((LIGHTBAR_CLASS, d["confidence"], box))
+                # jak LIGHTBAR_MODE=kadr: belka liczy sie tylko w klatce z pojazdem sluzb
+                yield vehicles + lights if vehicles else vehicles
         return
 
     v_conf = _env_float("VEHICLE_CONF", .44)
@@ -532,6 +552,7 @@ def process_video(
                     else:
                         boxes = None
                 else:
+                    run_info = _detector.dls_info
                     boxes = det
                 records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity))
                 if measured is not None:
