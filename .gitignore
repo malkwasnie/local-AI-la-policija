@@ -1,5 +1,14 @@
 dane/
 __pycache__/
 .venv/
+venv/
+.DS_Store
+*.mp4
+*.jsonl
+output_metadata.json
+wyniki/
+*.pt
+*.onnx
+*_openvino_model/
 .streamlit/
 .cache/
