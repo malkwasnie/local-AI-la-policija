@@ -276,3 +276,15 @@ def test_ramka_z_migania_za_wysoka_odrzucona(monkeypatch):
         rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)})
         got += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
     assert got and all(b is None for b in got)
+
+
+def test_ramka_z_migania_za_nisko_odrzucona(monkeypatch):
+    """Srodek ramki z migania nizej niz LIGHTBAR_FLASH_MAX_Y wysokosci pojazdu (swiatla stop) - bez pola."""
+    monkeypatch.setattr(decision, "LIGHTBAR_FLASH_BOX", True)
+    monkeypatch.setattr(decision, "LIGHTBAR_FLASH_MAX_Y", 0.05)  # migajace pole: srodek ok. 0,1 wysokosci
+    d = Decider(FPS, W, H, strict=True)
+    got = []
+    for i in range(40):
+        rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)})
+        got += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
+    assert got and all(b is None for b in got)

@@ -43,6 +43,9 @@ LIGHTBAR_FLASH_MIN_PX = int(_env_f("LIGHTBAR_FLASH_MIN_PX", 4))  # min. bok ramk
 # Maks. wysokosc ramki z migania jako ulamek wysokosci pojazdu: wyzsza ramka to zwykle odblask
 # slonca na szybie lub karoserii, nie belka.
 LIGHTBAR_FLASH_MAX_H = _env_f("LIGHTBAR_FLASH_MAX_H", 0.2)
+# Srodek ramki z migania musi lezec w gornych LIGHTBAR_FLASH_MAX_Y wysokosci pojazdu
+# (nizej sa swiatla stop i odblaski na karoserii).
+LIGHTBAR_FLASH_MAX_Y = _env_f("LIGHTBAR_FLASH_MAX_Y", 0.25)
 # Alarm z detektora belki bez migania (tryb strict): track sluzby ma swiatla_wlaczone
 # z pewnoscia >= LIGHTBAR_ALARM_CONF w >= LIGHTBAR_ALARM_K z ostatnich LIGHTBAR_ALARM_M
 # wywolan detektora belki na tym tracku. Domyslnie wlaczone; POJAZDY_ALARM_Z_BELKI=0 (albo
@@ -442,7 +445,8 @@ class Decider:
                     lb_seen = mem[3]
             fb = fr.lightbar_box
             if (fb is not None and min(fb[2] - fb[0], fb[3] - fb[1]) >= LIGHTBAR_FLASH_MIN_PX
-                    and fb[3] - fb[1] <= LIGHTBAR_FLASH_MAX_H * (box[3] - box[1])):
+                    and fb[3] - fb[1] <= LIGHTBAR_FLASH_MAX_H * (box[3] - box[1])
+                    and (fb[1] + fb[3]) / 2 - box[1] <= LIGHTBAR_FLASH_MAX_Y * (box[3] - box[1])):
                 self.flash_mem[tid] = (fb, n, box)
             fm = self.flash_mem.get(tid)
             if lb_box is None and LIGHTBAR_FLASH_BOX and fm and n - fm[1] <= LIGHTBAR_TTL:
