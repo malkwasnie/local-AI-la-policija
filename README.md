@@ -806,9 +806,8 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
 | `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
-| `.streamlit/config.toml` | motyw interfejsu (katalog jest w `.gitignore`) |
-| `output_metadata.json`, `output_annotated.mp4` | wynik przykładowego uruchomienia, leżą w gałęzi |
-| `venv/` | środowisko z Windows, leży w gałęzi, nie jest używane |
+| `.streamlit/config.toml` | motyw interfejsu (reszta katalogu jest w `.gitignore`) |
+| `.venv/` | środowisko tworzone przez `start-app.sh` (poza git) |
 
 ## Stan etapów
 
@@ -851,7 +850,7 @@ Znane ograniczenia:
 - Daleka karetka w `najszybsza_w_historii`: alarm około 5 s po wjeździe w kadr, w każdym wariancie.
 - JSON zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). Tak wymaga zadanie (lista pusta, gdy `emergency_active` jest fałszem), więc wykryty pojazd służb bez migania nie trafia do JSON.
 - Etykiety filmów zespołu są na poziomie segmentów, nie klatek.
-- W gałęzi leży katalog `venv/` (Windows) i `output_annotated.mp4`.
+- Katalog `venv/` i pliki `output_annotated.mp4`, `output_metadata.json` zostały usunięte z gałęzi, ale są w historii git, więc klon repo nie jest przez to mniejszy.
 - `start-app.sh` sprawdza tylko import `cv2`, `openvino`, `streamlit`; brak `imageio_ffmpeg`, `psutil` albo `pandas` nie uruchomi doinstalowania zależności.
 
 ## Odstępstwa od `test-jakub-pipeline-v2`
@@ -877,6 +876,7 @@ Znane ograniczenia:
 | Nieaktywny pojazd służb rysowany tylko z belką z modelu albo do 0,8 s po alarmie (z `wersja-z-rana-v2`), `DRAW_UNCONFIRMED=1` przywraca rysowanie wszystkich | model pojazdów daje klasę służb także zwykłym samochodom i obiektom przy drodze (film `2`: 38 detekcji służb bez pojazdu służb w kadrze) |
 | `ROOF_ROI` (`luzny`, `ostry`, `brak`) i `DLS_MODE` | opcje z `wersja-z-rana-v2`; pomiar nie pokazał zysku z `ostry` ani `brak`, więc domyślne zachowanie się nie zmieniło |
 | `LIGHTBAR_STATE`, domyślnie `nigdy`: alarm także z klasy `swiatla_wlaczone`, bez alarmu dla pojazdu z samą klasą `swiatla_wylaczone` | w filmie `5s` radiowóz z włączonymi światłami miał miganie w HSV tylko w klatkach 20–71 i 131–136, a białe auto obok dostawało alarm w klatkach 18–138; pomiar: 3294 i 10 klatek wobec 3263 i 37, mediana opóźnienia alarmu 14 wobec 17 klatek. `LIGHTBAR_STATE=ignoruj` przywraca poprzednie zachowanie |
+| Z gałęzi usunięte `venv/` (8023 pliki, 620 MB, środowisko z Windows), `output_annotated.mp4` (51 MB) i `output_metadata.json`; dopisane do `.gitignore` | pliki generowane; środowisko tworzy `start-app.sh` w `.venv/`, a wynik zapisuje każde uruchomienie potoku |
 | `app.py` z `wersja-z-rana-v2` (commit `9494422`) z dodaną listą „Silnik potoku” i zmierzoną telemetrią | jeden interfejs dla zespołu; wybór silnika jest potrzebny do pokazania trybu DL Streamer, a telemetria w poprzedniej wersji interfejsu była stałymi liczbami |
 
 ## Dane

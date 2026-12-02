@@ -1,5 +1,10 @@
 dane/
 __pycache__/
 .venv/
-.streamlit/
+.streamlit/*
+!.streamlit/config.toml
 .cache/
+venv/
+output_annotated.mp4
+output_metadata.json
+.DS_Store
