@@ -18,10 +18,30 @@ from siren_audio import siren_seconds
 ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
 
-# Klasy zgodne z modelem legion: 0..2 pojazdy uprzywilejowane, 3 lightbar
 LABELS = ["policja", "straz_pozarna", "pogotowie", "lightbar"]
 EMERGENCY_CLASSES = {0, 1, 2}
 LIGHTBAR_CLASS = 3
+
+# 2.2% powierzchni kadru jako granica trybu BLISKO / DALEKO
+FAR_AREA_RATIO = 0.022
+
+
+def _has_beacon_color_hint(frame, box):
+    """Szybki filtr: sprawdza, czy na dachu auta (górne 28%) jest jakikolwiek ślad koloru R/B."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    rx1 = max(0, int(x1 + 0.15 * bw))
+    rx2 = min(w, int(x2 - 0.15 * bw))
+    ry1 = max(0, int(y1 - 0.05 * bh))
+    ry2 = min(h, int(y1 + 0.28 * bh))
+    if rx2 <= rx1 or ry2 <= ry1:
+        return False
+    roi = frame[ry1:ry2, rx1:rx2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hue, sat, val = cv2.split(hsv)
+    beacon = ((hue <= 10) | (hue >= 170) | ((hue >= 95) & (hue <= 135))) & (sat >= 65) & (val >= 75)
+    return (np.count_nonzero(beacon) / max(1, beacon.size)) >= 0.02
 
 
 def _detector(device, tmp, source):
@@ -57,75 +77,120 @@ def _detector(device, tmp, source):
     vehicles = load("pojazdy-legion-n640-20261201_openvino_model")
     lights = load("lightbar-legion-n640-20261201_openvino_model")
 
-    def _infer_crop(crop_bgr, offset_x, offset_y, is_zoom=False):
-        ch, cw = crop_bgr.shape[:2]
+    def _prepare_tensor(bgr_img):
+        ch, cw = bgr_img.shape[:2]
         ratio = min(640 / ch, 640 / cw)
         rw, rh = max(1, round(cw * ratio)), max(1, round(ch * ratio))
         px, py = (640 - rw) // 2, (640 - rh) // 2
         image = np.full((640, 640, 3), 114, np.uint8)
-        image[py:py + rh, px:px + rw] = cv2.resize(crop_bgr, (rw, rh))
+        image[py:py + rh, px:px + rw] = cv2.resize(bgr_img, (rw, rh))
         tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
+        return tensor, ratio, px, py
 
-        crop_res = []
-        v_thresh = .34 if is_zoom else .44
+    def _find_vehicles(crop_bgr, offset_x, offset_y, thresh):
+        tensor, ratio, px, py = _prepare_tensor(crop_bgr)
         rows = vehicles(tensor)[vehicles.output(0)][0].T
         classes = rows[:, 4:].argmax(axis=1)
         scores = rows[:, 4:].max(axis=1)
-        keep = (scores >= v_thresh) & (classes < 3)
+        keep = (scores >= thresh) & (classes < 3)
         boxes = rows[keep, :4].copy()
         boxes[:, :2] -= boxes[:, 2:] / 2
         labels, confidence = classes[keep], scores[keep]
 
-        has_emerg = False
-        for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), v_thresh, .55)).flatten():
+        found = []
+        for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), thresh, .40)).flatten():
             a, b, bw, bh = boxes[i]
             coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
             coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
             if coords[2] > coords[0] and coords[3] > coords[1]:
-                cls_id = int(labels[i])
-                crop_res.append((cls_id, float(confidence[i]), coords))
-                if cls_id in EMERGENCY_CLASSES:
-                    has_emerg = True
+                found.append((int(labels[i]), float(confidence[i]), coords))
+        return found
 
-        if has_emerg:
-            l_rows = lights(tensor)[lights.output(0)][0].T
+    def predict(frame, active_tracks=None):
+        h, w = frame.shape[:2]
+        frame_area = max(1, w * h)
+
+        # 1. Pełny kadr: wyższy próg (.52) eliminuje cywilne auta
+        raw_cars = _find_vehicles(frame, 0, 0, thresh=.52)
+
+        # 2. Strefa dalekiej drogi: próg .44 + filtr koloru koguta dla mniej pewnych trafień (.44-.54)
+        zx1, zy1 = int(w * 0.15), int(h * 0.20)
+        zx2, zy2 = int(w * 0.85), int(h * 0.75)
+        if (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
+            for cls_id, conf, coords in _find_vehicles(frame[zy1:zy2, zx1:zx2], zx1, zy1, thresh=.44):
+                if conf >= .54 or _has_beacon_color_hint(frame, coords):
+                    raw_cars.append((cls_id, conf, coords))
+
+        # 3. Celowany ZOOM 3x WYŁĄCZNIE dla pojazdów już potwierdzonych, które się oddalają
+        if active_tracks:
+            for tr in active_tracks.values():
+                if not tr.get("was_confirmed"):
+                    continue
+                bx1, by1, bx2, by2 = tr["klt_box"]
+                bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+                if (bw * bh) / frame_area < FAR_AREA_RATIO * 1.6:
+                    cx, cy = (bx1 + bx2) / 2, (by1 + by2) / 2
+                    half_win = max(150, int(max(bw, bh) * 2.5))
+                    rx1, ry1 = max(0, int(cx - half_win)), max(0, int(cy - half_win))
+                    rx2, ry2 = min(w, int(cx + half_win)), min(h, int(cy + half_win))
+                    if (rx2 - rx1) >= 80 and (ry2 - ry1) >= 80:
+                        raw_cars.extend(_find_vehicles(frame[ry1:ry2, rx1:rx2], rx1, ry1, thresh=.30))
+
+        if not raw_cars:
+            return []
+
+        # Scalanie duplikatów (NMS + usuwanie ramek zagnieżdżonych)
+        g_boxes = [[d[2][0], d[2][1], d[2][2] - d[2][0], d[2][3] - d[2][1]] for d in raw_cars]
+        g_scores = [d[1] for d in raw_cars]
+        kept = np.asarray(cv2.dnn.NMSBoxes(g_boxes, g_scores, .25, .30)).flatten()
+        candidates = sorted(
+            [(raw_cars[i][0], raw_cars[i][1], np.clip(raw_cars[i][2], 0, [w, h, w, h]).tolist()) for i in kept],
+            key=lambda item: -item[1]
+        )
+
+        final_cars = []
+        for cls_id, conf, box in candidates:
+            bx1, by1, bx2, by2 = box
+            b_area = max(1, (bx2 - bx1) * (by2 - by1))
+            if any((max(0, min(bx2, fx2) - max(bx1, fx1)) * max(0, min(by2, fy2) - max(by1, fy1))) / min(b_area, max(1, (fx2 - fx1) * (fy2 - fy1))) > 0.65
+                   for _, _, (fx1, fy1, fx2, fy2) in final_cars):
+                continue
+            final_cars.append((cls_id, conf, box))
+
+        final_result = list(final_cars)
+
+        # Analiza belki lightbar na osobnym wycinku 640x640 dla każdego wykrytego auta
+        for cls_id, conf, (vx1, vy1, vx2, vy2) in final_cars[:4]:
+            vw, vh = vx2 - vx1, vy2 - vy1
+            is_far = (vw * vh) / frame_area < FAR_AREA_RATIO
+            cx1 = max(0, int(vx1 - vw * 0.15))
+            cy1 = max(0, int(vy1 - vh * 0.25))
+            cx2 = min(w, int(vx2 + vw * 0.15))
+            cy2 = min(h, int(vy2 + vh * 0.10))
+            car_crop = frame[cy1:cy2, cx1:cx2]
+            if car_crop.size == 0:
+                continue
+
+            c_tensor, c_ratio, c_px, c_py = _prepare_tensor(car_crop)
+            l_rows = lights(c_tensor)[lights.output(0)][0].T
             l_scores = l_rows[:, 4:].max(axis=1)
-            l_keep = l_scores >= .20
+            l_thresh = .26 if is_far else .32
+            l_keep = l_scores >= l_thresh
             l_boxes = l_rows[l_keep, :4].copy()
             l_boxes[:, :2] -= l_boxes[:, 2:] / 2
             l_conf = l_scores[l_keep]
-            for i in np.asarray(cv2.dnn.NMSBoxes(l_boxes.tolist(), l_conf.tolist(), .20, .55)).flatten():
+
+            for i in np.asarray(cv2.dnn.NMSBoxes(l_boxes.tolist(), l_conf.tolist(), l_thresh, .35)).flatten():
                 a, b, bw, bh = l_boxes[i]
-                coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
-                coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
-                if coords[2] > coords[0] and coords[3] > coords[1]:
-                    crop_res.append((LIGHTBAR_CLASS, float(l_conf[i]), coords))
-
-        return crop_res
-
-    def predict(frame):
-        h, w = frame.shape[:2]
-        # 1. Detekcja na pełnym kadrze (bliskie i średnie pojazdy)
-        raw_detections = _infer_crop(frame, 0, 0, is_zoom=False)
-
-        # 2. ZOOM na szeroką strefę drogi (10%-90% szerokości, 15%-80% wysokości)
-        zx1, zy1 = int(w * 0.10), int(h * 0.15)
-        zx2, zy2 = int(w * 0.90), int(h * 0.80)
-        if (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
-            raw_detections.extend(_infer_crop(frame[zy1:zy2, zx1:zx2], zx1, zy1, is_zoom=True))
-
-        # 3. Połączenie wyników z obu widoków i usunięcie duplikatów przez NMS
-        final_result = []
-        for cls_group in (EMERGENCY_CLASSES, {LIGHTBAR_CLASS}):
-            grp = [d for d in raw_detections if d[0] in cls_group]
-            if not grp:
-                continue
-            g_boxes = [[d[2][0], d[2][1], d[2][2] - d[2][0], d[2][3] - d[2][1]] for d in grp]
-            g_scores = [d[1] for d in grp]
-            for idx in np.asarray(cv2.dnn.NMSBoxes(g_boxes, g_scores, .20, .50)).flatten():
-                cls_id, conf, coords = grp[idx]
-                coords = np.clip(coords, 0, [w, h, w, h]).tolist()
-                final_result.append((cls_id, conf, coords))
+                l_coords = (np.array([a - c_px, b - c_py, a + bw - c_px, b + bh - c_py]) / c_ratio).round().astype(int)
+                l_coords = [
+                    int(np.clip(l_coords[0] + cx1, 0, w)),
+                    int(np.clip(l_coords[1] + cy1, 0, h)),
+                    int(np.clip(l_coords[2] + cx1, 0, w)),
+                    int(np.clip(l_coords[3] + cy1, 0, h)),
+                ]
+                if l_coords[2] > l_coords[0] and l_coords[3] > l_coords[1]:
+                    final_result.append((LIGHTBAR_CLASS, float(l_conf[i]), l_coords))
 
         return final_result
 
@@ -196,16 +261,18 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
     observed = boxes is not None
     boxes = boxes or []
     h, w = frame.shape[:2]
+    frame_area = max(1, w * h)
 
     cars = sorted(
-        (b for b in boxes if b[0] in EMERGENCY_CLASSES and ((b[2][2] - b[2][0]) * (b[2][3] - b[2][1])) < 0.6 * w * h),
+        (b for b in boxes if b[0] in EMERGENCY_CLASSES and ((b[2][2] - b[2][0]) * (b[2][3] - b[2][1])) < 0.6 * frame_area),
         key=lambda b: -b[1]
     )
 
     predictions = {}
     for key, track in list(tracks.items()):
         age = t - track["t"]
-        if age > .65:
+        max_age = .95 if track.get("was_confirmed") else .60
+        if age > max_age:
             del tracks[key]
             continue
         predictions[key] = np.asarray(track["klt_box"]).round().clip(0, [w, h, w, h]).astype(int).tolist()
@@ -216,14 +283,15 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         matches = [(_iou(box, pred), k) for k, pred in predictions.items()
                    if k not in used]
         overlap, k = max(matches, default=(0, 0))
-        if overlap < .15:
+        if overlap < .08:
             k = max(tracks, default=0) + 1
-            tracks[k] = dict(history=deque(), until=-1, hits=0)
-        if overlap >= .25:
+            tracks[k] = dict(history=deque(), until=-1, hits=0, has_lightbar=False, was_confirmed=False, lb_hits=0)
+        if overlap >= .20:
             box = np.rint(.65 * np.array(box) + .35 * np.array(predictions[k])).astype(int).tolist()
             cars[index] = (cls, score, box)
         track = tracks[k]
-        track.update(cls=cls, score=score, box=box, t=t, hits=track["hits"] + 1)
+        best_cls = track["cls"] if (track.get("was_confirmed") and score < .45) else cls
+        track.update(cls=best_cls, score=score, box=box, t=t, hits=track["hits"] + 1)
         track["klt_box"] = box
         track["points"] = _klt_features(gray, box)
         track["flow_valid"] = False
@@ -231,7 +299,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         keys.append(k)
 
     for k, box in predictions.items():
-        if k not in used and (t - tracks[k]["t"]) > .35:
+        if k not in used and (t - tracks[k]["t"]) > .50:
             if observed:
                 del tracks[k]
             continue
@@ -240,14 +308,13 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
             cars.append((tracks[k]["cls"], tracks[k]["score"], box))
             keys.append(k)
 
-    # Dopasowanie wykrytego koguta (lightbar) do górnych 65% bryły pojazdu
     lamps = {}
     for cls, score, box in boxes:
         if cls != LIGHTBAR_CLASS:
             continue
         x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         owners = [((c - a) * (d - b), i) for i, (_, _, (a, b, c, d)) in enumerate(cars)
-                  if a <= x <= c and b <= y <= b + 0.65 * (d - b)]
+                  if a <= x <= c and b <= y <= b + 0.50 * (d - b)]
         if owners:
             i = min(owners)[1]
             if i not in lamps or score > lamps[i][0]:
@@ -259,19 +326,29 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
     min_saturation = round(140 - 100 * hsv_sensitivity)
     min_pulse = 55 - 40 * hsv_sensitivity
 
-    # 3. Dla każdego wykrytego pojazdu służb wyznaczamy belkę (z modelu lights lub górę dachu)
     for i, (cls, score, box) in enumerate(cars):
         s = tracks[keys[i]]
         a, b, c, d = box
         bw, bh = max(c - a, 1), max(d - b, 1)
+        is_far = (bw * bh) / frame_area < FAR_AREA_RATIO
 
         lamp = lamps.get(i)
         if lamp:
             _, (l, u, r, v) = lamp
-            s["relative"] = [(l - a) / bw, (u - b) / bh, (r - a) / bw, (v - b) / bh]
+            new_rel = np.array([(l - a) / bw, (u - b) / bh, (r - a) / bw, (v - b) / bh])
+            if 0.0 <= new_rel[1] <= 0.45 and new_rel[2] > new_rel[0] and new_rel[3] > new_rel[1]:
+                if "relative" not in s or not s.get("has_lightbar"):
+                    s["relative"] = new_rel.tolist()
+                    s["lb_hits"] = 1
+                elif is_far or s.get("lb_hits", 0) < 5:
+                    alpha = 0.40 if is_far else 0.25
+                    smoothed = alpha * new_rel + (1.0 - alpha) * np.array(s["relative"])
+                    s["relative"] = smoothed.tolist()
+                    s["lb_hits"] = s.get("lb_hits", 0) + 1
+                s["has_lightbar"] = True
         elif "relative" not in s:
-            # Jeśli dalekie auto nie ma jeszcze osobnego boxa lightbar, sprawdzamy górne 25% jego dachu
             s["relative"] = [0.20, 0.0, 0.80, 0.25]
+            s["has_lightbar"] = False
 
         lightbar = None
         if "relative" in s:
@@ -288,7 +365,8 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                 hue, sat, val = cv2.split(cv2.cvtColor(sample, cv2.COLOR_BGR2HSV))
                 is_white_glare = (sat < 85) & (val > 235)
                 beacon = ((hue <= 10) | (hue >= 170) | ((hue >= 95) & (hue <= 135))) & (~is_white_glare)
-                colored = np.where(beacon & (sat >= min_saturation), val, 0)
+                eff_sat = max(55, min_saturation - 25) if is_far else min_saturation
+                colored = np.where(beacon & (sat >= eff_sat), val, 0)
                 middle = max(1, colored.shape[1] // 2)
                 halves = (colored[:, :middle], colored[:, middle:])
                 levels = []
@@ -300,43 +378,61 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                 if hist and t - hist[-1][0] > .45:
                     hist.clear()
                 hist.append((t, *levels))
-                while hist and t - hist[0][0] > 1.8:
+                # Krótkie okno historii (0.85s), żeby stare błyski szybko znikały po zgaszeniu koguta
+                while hist and t - hist[0][0] > 0.85:
                     hist.popleft()
                 times, left, right = np.asarray(hist).T
+
+                if s.get("was_confirmed"):
+                    min_req_high = 85 if is_far else 95
+                    min_req_pulse = max(30, min_pulse - 10) if is_far else min_pulse
+                elif s.get("has_lightbar"):
+                    min_req_high = 105
+                    min_req_pulse = min_pulse
+                else:
+                    min_req_high = 175
+                    min_req_pulse = max(min_pulse, 95)
+
                 for values in (left, right):
                     low, high = np.percentile(values, [15, 90])
                     pulse = high - low
                     strobe_energy = max(strobe_energy, float(pulse / 255))
-                    if pulse < min_pulse or high < 80:
+                    if pulse < min_req_pulse or high < min_req_high:
                         continue
                     stable = (values <= low + .3 * pulse) | (values >= high - .3 * pulse)
                     states = values[stable] > (low + high) / 2
                     rises = times[stable][1:][states[1:] & ~states[:-1]]
                     periods = np.diff(rises)
-                    repeated = rises[1:][(periods >= .10) & (periods <= 1.1)]
-                    if repeated.size:
-                        s["until"] = max(s["until"], float(repeated[-1]) + .75)
+                    repeated = rises[1:][(periods >= .10) & (periods <= 0.75)]
+                    # Przedłużamy alarm wyłącznie od czasu faktycznego ostatniego błysku (+0.35s)
+                    if repeated.size or (s.get("was_confirmed") and rises.size >= 1 and (t - float(rises[-1])) <= 0.30):
+                        last_rise = float(repeated[-1]) if repeated.size else float(rises[-1])
+                        s["until"] = max(s["until"], last_rise + 0.35)
+                        s["was_confirmed"] = True
 
         on = lightbar is not None and t <= s["until"]
+        if not on and t > s["until"] + 0.80:
+            s["was_confirmed"] = False
         if on:
+            s["was_confirmed"] = True
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
-        drawings.append((cls, box, lightbar, on, keys[i] not in used))
+        drawings.append((cls, box, lightbar, on, s.get("has_lightbar", False) or s.get("was_confirmed", False), is_far))
 
-    # Rysujemy wszystkie wykryte pojazdy służb (czerwony = aktywny, zielony = wykryty/nie miga)
-    for cls, (a, b, c, d), lightbar, on, predicted in drawings:
+    for cls, (a, b, c, d), lightbar, on, show_box, is_far in drawings:
+        if not show_box and not on:
+            continue
         if lightbar:
             l, u, r, v = lightbar
             cv2.rectangle(frame, (l, u), (r, v), (0, 255, 255), 2)
-            cv2.putText(frame, "LIGHTBAR ROI", (l, max(15, u - 4)),
-                        cv2.FONT_HERSHEY_SIMPLEX, .42, (0, 255, 255), 1)
         color = (0, 0, 255) if on else (0, 220, 80)
+        mode_tag = " [DALEKO]" if is_far else ""
         status_txt = " [EMERGENCY MIGA]" if on else " (nie miga)"
         cv2.rectangle(frame, (a, b), (c, d), color, 4 if on else 2)
-        cv2.putText(frame, LABELS[cls].upper() + status_txt, (a, max(20, b - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, .55, color, 2)
+        cv2.putText(frame, LABELS[cls].upper() + mode_tag + status_txt, (a, max(20, b - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .52, color, 2)
 
     for k in list(tracks):
-        if t - tracks[k]["t"] > 1.2:
+        if t - tracks[k]["t"] > 1.4:
             del tracks[k]
 
     return dict(emergency_active=bool(active), vehicles=active, strobe_energy=strobe_energy)
@@ -393,7 +489,7 @@ def process_video(
                 if det is None:
                     raise RuntimeError("Brakuje klatki w metadanych DL Streamera")
                 if callable(det):
-                    boxes = det(frame) if len(records) % 2 == 0 else None
+                    boxes = det(frame, tracks) if len(records) % 2 == 0 else None
                 else:
                     boxes = det
                 records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity))
