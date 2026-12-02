@@ -16,7 +16,8 @@ import openvino as ov
 from siren_audio import siren_seconds
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
+VEHICLES_MODEL = ROOT / "models/pojazdy-legion-n640-20261201_openvino_model/best.xml"
+LIGHTBAR_MODEL = ROOT / "models/lightbar-legion-n640-20261201_openvino_model/best.xml"
 
 LABELS = ["policja", "straz_pozarna", "pogotowie", "lightbar"]
 EMERGENCY_CLASSES = {0, 1, 2}
@@ -44,6 +45,30 @@ def _has_beacon_color_hint(frame, box):
     return (np.count_nonzero(beacon) / max(1, beacon.size)) >= 0.02
 
 
+def _parse_dlstreamer_object(item, boxes):
+    """Rekurencyjnie wyciąga detekcje pojazdów oraz zagnieżdżone belki lightbar z ROI."""
+    x, y, bw, bh = item.get("x", 0), item.get("y", 0), item.get("w", 0), item.get("h", 0)
+    d = item.get("detection", {})
+    if "label_id" in d and bw > 0 and bh > 0:
+        cls_id = int(d["label_id"])
+        conf = float(d["confidence"])
+        coords = [int(round(x)), int(round(y)), int(round(x + bw)), int(round(y + bh))]
+        if cls_id in EMERGENCY_CLASSES:
+            boxes.append((cls_id, conf, coords))
+        elif cls_id == LIGHTBAR_CLASS or d.get("label") == "lightbar":
+            boxes.append((LIGHTBAR_CLASS, conf, coords))
+
+    for sub in item.get("objects", []):
+        sd = sub.get("detection", {})
+        sx, sy, sbw, sbh = sub.get("x", 0), sub.get("y", 0), sub.get("w", 0), sub.get("h", 0)
+        if "label_id" in sd and sbw > 0 and sbh > 0:
+            boxes.append((
+                LIGHTBAR_CLASS,
+                float(sd["confidence"]),
+                [int(round(sx)), int(round(sy)), int(round(sx + sbw)), int(round(sy + sbh))],
+            ))
+
+
 def _detector(device, tmp, source):
     def available(args):
         return shutil.which(args[0]) and subprocess.run(
@@ -53,29 +78,36 @@ def _detector(device, tmp, source):
     backend = os.getenv("INTEL_PIPELINE_BACKEND", "auto")
     if backend not in {"auto", "dlstreamer", "openvino"}:
         raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
-    if backend == "dlstreamer":
+
+    use_dlstreamer = backend == "dlstreamer" or (
+        backend == "auto"
+        and os.name != "nt"
+        and available(["bash", "--version"])
+        and (available(["gst-inspect-1.0", "gvadetect"]) or available(["docker", "info"]))
+    )
+
+    if use_dlstreamer:
         path = tmp / "frames.jsonl"
-        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, MODEL,
-                        path, device], check=True)
+        dls_mode = os.getenv("DLS_MODE", "")
+        cmd = ["bash", str(ROOT / "start-dlstreamer.sh")]
+        if dls_mode in {"--native", "--docker", "--sudo-docker"}:
+            cmd.append(dls_mode)
+        cmd.extend([str(source), str(VEHICLES_MODEL), str(LIGHTBAR_MODEL), str(path), device])
+        subprocess.run(cmd, check=True)
         with path.open() as stream:
             for line in stream:
                 boxes = []
                 for item in json.loads(line).get("objects", []):
-                    d = item.get("detection", {})
-                    if "label_id" in d:
-                        x, y = item["x"], item["y"]
-                        boxes.append((d["label_id"], d["confidence"],
-                                      [x, y, x + item["w"], y + item["h"]]))
+                    _parse_dlstreamer_object(item, boxes)
                 yield boxes
         return
 
     core = ov.Core()
-    def load(rel_path):
-        return core.compile_model(str(ROOT / "models" / rel_path / "best.xml"), device,
-                                  {"PERFORMANCE_HINT": "LATENCY"})
+    def load(xml_path):
+        return core.compile_model(str(xml_path), device, {"PERFORMANCE_HINT": "LATENCY"})
 
-    vehicles = load("pojazdy-legion-n640-20261201_openvino_model")
-    lights = load("lightbar-legion-n640-20261201_openvino_model")
+    vehicles = load(VEHICLES_MODEL)
+    lights = load(LIGHTBAR_MODEL)
 
     def _prepare_tensor(bgr_img):
         ch, cw = bgr_img.shape[:2]
@@ -110,10 +142,8 @@ def _detector(device, tmp, source):
         h, w = frame.shape[:2]
         frame_area = max(1, w * h)
 
-        # 1. Pełny kadr: wyższy próg (.52) eliminuje cywilne auta
         raw_cars = _find_vehicles(frame, 0, 0, thresh=.52)
 
-        # 2. Strefa dalekiej drogi: próg .44 + filtr koloru koguta dla mniej pewnych trafień (.44-.54)
         zx1, zy1 = int(w * 0.15), int(h * 0.20)
         zx2, zy2 = int(w * 0.85), int(h * 0.75)
         if (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
@@ -121,7 +151,6 @@ def _detector(device, tmp, source):
                 if conf >= .54 or _has_beacon_color_hint(frame, coords):
                     raw_cars.append((cls_id, conf, coords))
 
-        # 3. Celowany ZOOM 3x WYŁĄCZNIE dla pojazdów już potwierdzonych, które się oddalają
         if active_tracks:
             for tr in active_tracks.values():
                 if not tr.get("was_confirmed"):
@@ -139,7 +168,6 @@ def _detector(device, tmp, source):
         if not raw_cars:
             return []
 
-        # Scalanie duplikatów (NMS + usuwanie ramek zagnieżdżonych)
         g_boxes = [[d[2][0], d[2][1], d[2][2] - d[2][0], d[2][3] - d[2][1]] for d in raw_cars]
         g_scores = [d[1] for d in raw_cars]
         kept = np.asarray(cv2.dnn.NMSBoxes(g_boxes, g_scores, .25, .30)).flatten()
@@ -159,7 +187,6 @@ def _detector(device, tmp, source):
 
         final_result = list(final_cars)
 
-        # Analiza belki lightbar na osobnym wycinku 640x640 dla każdego wykrytego auta
         for cls_id, conf, (vx1, vy1, vx2, vy2) in final_cars[:4]:
             vw, vh = vx2 - vx1, vy2 - vy1
             is_far = (vw * vh) / frame_area < FAR_AREA_RATIO
@@ -285,12 +312,24 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         overlap, k = max(matches, default=(0, 0))
         if overlap < .08:
             k = max(tracks, default=0) + 1
-            tracks[k] = dict(history=deque(), until=-1, hits=0, has_lightbar=False, was_confirmed=False, lb_hits=0)
+            tracks[k] = dict(
+                history=deque(), until=-1, hits=0, has_lightbar=False,
+                was_confirmed=False, lb_hits=0, cls_votes={}, cls=cls
+            )
         if overlap >= .20:
             box = np.rint(.65 * np.array(box) + .35 * np.array(predictions[k])).astype(int).tolist()
             cars[index] = (cls, score, box)
         track = tracks[k]
-        best_cls = track["cls"] if (track.get("was_confirmed") and score < .45) else cls
+
+        # Ważone głosowanie klasy na przestrzeni całego toru (eliminuje skakanie Policja <-> Straż Pożarna)
+        votes = track["cls_votes"]
+        votes[cls] = votes.get(cls, 0.0) + float(score)
+        current_cls = track["cls"]
+        best_cls = max(
+            votes.keys(),
+            key=lambda c: votes[c] * (1.25 if c == current_cls else 1.0)
+        )
+
         track.update(cls=best_cls, score=score, box=box, t=t, hits=track["hits"] + 1)
         track["klt_box"] = box
         track["points"] = _klt_features(gray, box)
@@ -378,7 +417,6 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                 if hist and t - hist[-1][0] > .45:
                     hist.clear()
                 hist.append((t, *levels))
-                # Krótkie okno historii (0.85s), żeby stare błyski szybko znikały po zgaszeniu koguta
                 while hist and t - hist[0][0] > 0.85:
                     hist.popleft()
                 times, left, right = np.asarray(hist).T
@@ -404,7 +442,6 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                     rises = times[stable][1:][states[1:] & ~states[:-1]]
                     periods = np.diff(rises)
                     repeated = rises[1:][(periods >= .10) & (periods <= 0.75)]
-                    # Przedłużamy alarm wyłącznie od czasu faktycznego ostatniego błysku (+0.35s)
                     if repeated.size or (s.get("was_confirmed") and rises.size >= 1 and (t - float(rises[-1])) <= 0.30):
                         last_rise = float(repeated[-1]) if repeated.size else float(rises[-1])
                         s["until"] = max(s["until"], last_rise + 0.35)
@@ -416,7 +453,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         if on:
             s["was_confirmed"] = True
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
-        drawings.append((cls, box, lightbar, on, s.get("has_lightbar", False) or s.get("was_confirmed", False), is_far))
+        drawings.append((s["cls"], box, lightbar, on, s.get("has_lightbar", False) or s.get("was_confirmed", False), is_far))
 
     for cls, (a, b, c, d), lightbar, on, show_box, is_far in drawings:
         if not show_box and not on:
