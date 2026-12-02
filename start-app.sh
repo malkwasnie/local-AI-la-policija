@@ -19,4 +19,5 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
-exec .venv/bin/streamlit run app.py --server.address 127.0.0.1
+# APP_ADDRESS=0.0.0.0 udostępnia aplikację w sieci lokalnej (bez logowania); APP_PORT zmienia port (domyślnie 8501).
+exec .venv/bin/streamlit run app.py --server.address "${APP_ADDRESS:-127.0.0.1}" ${APP_PORT:+--server.port "$APP_PORT"}

@@ -41,6 +41,16 @@ Skrypt tworzy `.venv`, instaluje `requirements.txt` i uruchamia Streamlit na `12
 
 Wymagania: Python 3.11 lub nowszy, `venv`, pakiety z `requirements.txt`. Skrypt wymaga też systemowego `ffmpeg` (sprawdza `command -v ffmpeg`, komunikat podaje `sudo apt install ffmpeg`), choć kod używa FFmpeg z `imageio-ffmpeg`.
 
+Dostęp z innych komputerów w sieci lokalnej (domyślnie aplikacja słucha tylko na `127.0.0.1`):
+
+```bash
+APP_ADDRESS=0.0.0.0 APP_PORT=8530 ./start-app.sh
+```
+
+Aplikacja jest wtedy pod `http://<adres IP komputera>:8530` i nie ma logowania: każdy w tej sieci może uruchomić analizę, wgrać film albo wskazać ścieżkę pliku MP4 na komputerze z aplikacją. Przycisk „Wybierz MP4 z komputera” otwiera okno na ekranie komputera z aplikacją, więc z innego komputera używaj pola ścieżki albo wgrania przez przeglądarkę. Sprawdzone 2026-12-02 z drugiego komputera w tej samej sieci (film `15s`, urządzenie `AUTO`, silnik OpenVINO): 260 z 269 klatek z alarmem, 18,0 kl./s, wynik 16 s po kliknięciu.
+
+![Wynik analizy filmu 15s w aplikacji otwartej z innego komputera w sieci](docs/app-siec-wynik.jpg)
+
 Wybór modelu zmienną środowiskową, przykład z eksportem 736x1280:
 
 ```bash
@@ -165,7 +175,7 @@ Argumentem jest plik JSON albo katalog z plikami `*.json`. Skrypt wypisuje liczb
 
 ## Tryb Intel DL Streamer
 
-`INTEL_PIPELINE_BACKEND=dlstreamer` (albo „Silnik potoku: Intel DL Streamer” w panelu bocznym `app.py`) przenosi detekcję do potoku GStreamer z elementami Intel DL Streamer. Tryb jest opcjonalny; domyślnie działa silnik OpenVINO.
+`INTEL_PIPELINE_BACKEND=dlstreamer` (albo „Silnik potoku: Intel DL Streamer” w panelu bocznym `app.py`, albo `process_video(..., backend="dlstreamer")`) przenosi detekcję do potoku GStreamer z elementami Intel DL Streamer. Tryb jest opcjonalny; domyślnie działa silnik OpenVINO.
 
 Potok z `start-dlstreamer.sh`:
 
@@ -191,7 +201,7 @@ Różnice względem trybu domyślnego:
 - detekcja na każdej klatce (tryb domyślny: co druga),
 - cały film przechodzi przez GStreamer przed rysowaniem, więc podgląd na żywo w `app.py` rusza dopiero po zakończeniu detekcji,
 - brak pomiaru czasu inferencji (`infer_ms` puste),
-- urządzenie `AUTO` w kontenerze działa na CPU, bo do kontenera trafia tylko urządzenie wybrane jako NPU albo GPU (film `15s`: 6,9 kl./s i ten sam wynik co na CPU); w tym trybie wybieraj NPU,
+- urządzenie `AUTO` oznacza w tym trybie NPU, gdy system ma `/dev/accel/accel*`, a w przeciwnym razie CPU (`start-dlstreamer.sh`). Sam `gvadetect` z `device=AUTO` liczył w kontenerze na CPU: film `15s` 6,9 kl./s wobec 24,4 kl./s na NPU (`scripts/pomiar_filmow.py`),
 - identyfikatory z `gvatrack` nie są używane; śledzenie robi KLT w Pythonie.
 
 Pomiar na 24 filmach zespołu (laptop Intel, Docker 29.1.3, obraz `intel/dlstreamer:latest` o identyfikatorze `0c7db4a0f014`, 2026-12-02; metoda i etykiety jak w sekcji „Pomiar na filmach zespołu”). Pierwszy wiersz to tryb domyślny dla porównania:
@@ -283,7 +293,9 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 | `LIGHTBAR_CONF` | 0.20 | próg belki |
 | `PIPELINE_ZOOM` | `auto` | drugie przejście na wycinku 10–90% szerokości i 15–80% wysokości kadru; `auto` włącza je, gdy wejście modelu pojazdów jest węższe niż 1024 px; `1` / `0` wymusza |
 | `LIGHTBAR_MODE` | `kadr` | `kadr`: belka szukana na tym samym widoku co pojazdy; `wycinki`: belka szukana na wycinkach maksymalnie 3 pojazdów służb (ramka powiększona o 15%) |
-| `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer`: detekcja w potoku Intel DL Streamer (te same modele i progi, bez zoomu i bez `LIGHTBAR_MODE=wycinki`); `openvino` i `auto`: silnik OpenVINO. Wybór w panelu bocznym `app.py` nadpisuje tę zmienną |
+| `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer`: detekcja w potoku Intel DL Streamer (te same modele i progi, bez zoomu i bez `LIGHTBAR_MODE=wycinki`); `openvino` i `auto`: silnik OpenVINO. W `app.py` zmienna ustawia tylko początkową pozycję listy „Silnik potoku”; wybór z listy trafia do `process_video` parametrem `backend` |
+| `APP_ADDRESS` | `127.0.0.1` | adres, na którym `start-app.sh` uruchamia Streamlit; `0.0.0.0` udostępnia aplikację w sieci lokalnej |
+| `APP_PORT` | `8501` (domyślny port Streamlit) | port aplikacji w `start-app.sh` |
 | `DLS_IMAGE` | `intel/dlstreamer:latest` | obraz Dockera dla `start-dlstreamer.sh`, gdy w systemie nie ma `gvadetect` |
 
 ## Wyniki
@@ -582,6 +594,7 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `.cache/openvino` | pamięć podręczna skompilowanych modeli (generowana) |
 | `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru), `sprawdz_json.py` (kontrola formatu JSON z zadania) |
 | `docs/dysk-sieciowy.md` | dostęp do wspólnego dysku z danymi |
+| `docs/app-siec-wynik.jpg` | zrzut aplikacji otwartej z innego komputera w sieci |
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
 | `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
@@ -607,7 +620,8 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
 | Tryb Intel DL Streamer (`INTEL_PIPELINE_BACKEND=dlstreamer`) | działa na NPU i CPU: 24 z 24 filmów, 2739 klatek z alarmem wobec 3263 w trybie domyślnym; GPU niezmierzone; uruchamiany w Dockerze, natywna instalacja DL Streamera niesprawdzona |
 | Kontrola formatu JSON z zadania (`scripts/sprawdz_json.py`) | gotowe, 0 odstępstw w 24 filmach |
-| `app.py` na laptopie Intel, oba silniki na NPU (przebieg przez `streamlit.testing`, film `15s`, z analizą syreny) | działa bez wyjątków: OpenVINO 260 z 269 klatek z alarmem przy 26,2 kl./s, Intel DL Streamer 257 z 269 przy 23,8 kl./s; kliknięcia w przeglądarce niesprawdzone |
+| `app.py` na laptopie Intel, oba silniki na NPU (przebieg przez `streamlit.testing`, film `15s`, z analizą syreny) | działa bez wyjątków: OpenVINO 260 z 269 klatek z alarmem przy 26,2 kl./s, Intel DL Streamer 257 z 269 przy 23,8 kl./s; kliknięcia w przeglądarce sprawdzone tylko dla silnika OpenVINO (wiersz niżej) |
+| `app.py` otwarta z innego komputera w sieci (`APP_ADDRESS=0.0.0.0`) | działa: film `15s`, `AUTO`, OpenVINO, 260 z 269 klatek z alarmem, 18,0 kl./s; silnik DL Streamer i wgranie pliku przez przeglądarkę z innego komputera niesprawdzone |
 | Fine-tuning według procedury wyżej | niewykonane |
 
 Rozwój i testy poprawności: MacBook Air M1, tylko CPU. Docelowy sprzęt: laptop Intel Core Ultra 7 165U (CPU, iGPU, NPU), OpenVINO 2026.5.
@@ -644,7 +658,9 @@ Znane ograniczenia:
 | README przepisany | poprzedni opisywał model YOLO26n 512 px, którego silnik OpenVINO już nie używa |
 | Panel „Telemetria Hardware” w `app.py`: pomiar NPU i iGPU zamiast stałych 78% i 64% | wartości były wpisane w kodzie i nie zależały od pracy sprzętu. Sprawdzone na laptopie Intel (film `11s`, 3 s próbki): spoczynek NPU 0% / iGPU 0%; inferencja na NPU 41% / 0%; na iGPU 0% / 25%; na CPU 0% / 0% |
 | Backend DL Streamer przepisany na modele z `VEHICLE_MODEL` i `LIGHTBAR_MODEL` (dwa `gvadetect`, klasy po nazwie etykiety, progi w Pythonie, próg `gvadetect` 0,25 → 0,1) | poprzednia wersja kończyła się wyjątkiem `JSONDecodeError` na pustej ostatniej linii pliku JSON Lines, a jej model YOLO26n 512 px dał 0 detekcji w 269 klatkach filmu `15s`. Tryb domyślny bez zmian: JSON dla `15s` i `7s` na NPU identyczny przed zmianą i po niej (`cmp`) |
-| Wybór silnika (OpenVINO albo Intel DL Streamer) w panelu bocznym `app.py` | tryb DL Streamer da się pokazać z interfejsu bez restartu aplikacji |
+| Wybór silnika (OpenVINO albo Intel DL Streamer) w panelu bocznym `app.py`, przekazywany do `process_video` nowym parametrem `backend` | tryb DL Streamer da się pokazać z interfejsu bez restartu aplikacji. Parametr zamiast zmiennej środowiskowej, bo zmienna jest wspólna dla całego procesu: przy dwóch osobach korzystających z aplikacji wybór jednej zmieniał silnik drugiej |
+| `start-dlstreamer.sh`: urządzenie `AUTO` zamieniane na NPU (gdy jest w systemie) albo CPU | `gvadetect` z `device=AUTO` liczył w kontenerze na CPU, a `AUTO` jest domyślną pozycją w `app.py` |
+| `start-app.sh`: adres i port ze zmiennych `APP_ADDRESS` i `APP_PORT` | uruchomienie aplikacji dla innych komputerów w sieci bez edycji skryptu; domyślnie nadal `127.0.0.1` |
 
 ## Dane
 

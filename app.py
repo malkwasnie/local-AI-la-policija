@@ -130,8 +130,6 @@ with st.sidebar:
         help="Intel DL Streamer: detekcja w potoku GStreamer (gvadetect) na wybranym urządzeniu, "
              "bez drugiego przejścia na wycinku kadru. Wymaga DL Streamera w systemie albo Dockera.",
     )
-    if engine == "Intel DL Streamer" and device_code == "AUTO":
-        st.caption("W trybie Intel DL Streamer wybierz NPU: przy AUTO detekcja w kontenerze idzie na CPU.")
     detect_siren = st.toggle("Wykrywaj syrenę w audio MP4", value=True)
     sound_enabled = st.toggle("🔊 Sygnał dźwiękowy alarmu", value=True)
     hsv_sens = st.slider("🎛️ Czułość detektora błysków HSV:", 0.0, 1.0, 0.5, 0.05)
@@ -253,7 +251,6 @@ if video_path:
         result_dir = tempfile.TemporaryDirectory()
         out_video = os.path.join(result_dir.name, "output_annotated.mp4")
         out_json = os.path.join(result_dir.name, "output_metadata.json")
-        os.environ["INTEL_PIPELINE_BACKEND"] = "dlstreamer" if engine == "Intel DL Streamer" else "openvino"
         try:
             metadata, avg_fps = process_video(
                 input_mp4_path=video_path,
@@ -263,7 +260,8 @@ if video_path:
                 progress_callback=lambda p: progress_bar.progress(float(p), text=f"Strumieniowanie Real-Time: {int(p*100)}%"),
                 detect_siren=detect_siren,
                 hsv_sensitivity=hsv_sens,
-                frame_callback=on_live_frame
+                frame_callback=on_live_frame,
+                backend="dlstreamer" if engine == "Intel DL Streamer" else "openvino",
             )
         except Exception as exc:
             result_dir.cleanup()

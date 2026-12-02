@@ -155,13 +155,13 @@ def _decode(out, thresh, is_vehicle, mapping, offset):
     return result
 
 
-def _detector(device, tmp, source):
+def _detector(device, tmp, source, backend=None):
     def available(args):
         return shutil.which(args[0]) and subprocess.run(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         ).returncode == 0
 
-    backend = os.getenv("INTEL_PIPELINE_BACKEND", "auto")
+    backend = backend or os.getenv("INTEL_PIPELINE_BACKEND", "auto")
     if backend not in {"auto", "dlstreamer", "openvino"}:
         raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
     if backend == "dlstreamer":
@@ -501,6 +501,7 @@ def process_video(
     hsv_sensitivity: float = .5,
     detect_siren: bool = True,
     frame_callback=None,
+    backend: str | None = None,
 ) -> tuple[list[dict], float]:
     source, video, metadata = map(lambda p: Path(p).resolve(),
                                   (input_mp4_path, output_mp4_path, output_json_path))
@@ -528,7 +529,7 @@ def process_video(
         h, w = frame.shape[:2]
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         audio_flags = siren_seconds(source) if detect_siren else []
-        detector = _detector(device, tmp, source)
+        detector = _detector(device, tmp, source, backend)
         stack.callback(detector.close)
         if progress_callback:
             progress_callback(0.)

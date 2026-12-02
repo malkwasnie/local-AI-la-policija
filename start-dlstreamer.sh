@@ -23,7 +23,12 @@ if [[ -n ${5:-} ]]; then
     exit 2
   }
 fi
-case "$device" in AUTO|CPU|GPU|NPU) ;; *) printf 'Urządzenie musi być CPU, GPU albo NPU.\n' >&2; exit 2;; esac
+case "$device" in AUTO|CPU|GPU|NPU) ;; *) printf 'Urządzenie musi być AUTO, CPU, GPU albo NPU.\n' >&2; exit 2;; esac
+if [[ "$device" == AUTO ]]; then
+  # AUTO w gvadetect liczy na CPU (w kontenerze nie widzi akceleratorów): NPU, gdy jest w systemie, inaczej CPU.
+  if compgen -G '/dev/accel/accel[0-9]*' >/dev/null; then device=NPU; else device=CPU; fi
+  printf 'Urządzenie AUTO: wybrano %s.\n' "$device" >&2
+fi
 [[ -f "$video" && -f "$model" && -f "${model%.xml}.bin" && "$model" == *.xml ]] || {
   printf 'Potrzebne są pliki MP4, XML i odpowiadający mu BIN.\n' >&2
   exit 2
