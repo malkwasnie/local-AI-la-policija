@@ -442,6 +442,84 @@ rozstrzygnąć, czy belka świeci:
 
 ![18s: karetka, alarm od kl. 24 po zmianie, stan belki niepewny](docs/belka-18s.jpg)
 
+### Model z internetu: EVdet (2.12.2026)
+
+Źródło: https://github.com/PeterLoukas/Autonomous-Vehicle-Detection, licencja MIT (plik `LICENSE`),
+commit `41349d6` (2026-09-21), plik `weights/best.pt` w repozytorium. Artykuł: Loukas, Bassir,
+Amanatiadis, „YOLOv8-EVdet”, 2026, DOI 10.1177/17298806261486243. Model YOLOv8m uczony na
+13 953 klatkach z nagrań kamer samochodowych z YouTube; autorzy używają `imgsz=1024`.
+Repozytorium ma 0 gwiazdek i jednego autora. `best.pt` (sha256 `37fb714a…4fdba8ad`) przed
+wczytaniem sprawdzony `pickletools` (tylko klasy `torch` i `ultralytics`), wczytany i
+wyeksportowany w osobnym środowisku poza repo (`~/Documents/GitHub/modele-zewnetrzne/evdet/`,
+tam `ZRODLO.md` z pełnymi sumami). Eksport OpenVINO FP16 w dwóch rozmiarach wejścia:
+`models/evdet-640_openvino_model` i `models/evdet-1024_openvino_model`, po 51,7 MB.
+Katalogów nie ma w git (rozmiar); trzeba je odtworzyć wg `ZRODLO.md` albo skopiować.
+
+Mapowanie klas EVdet na klasy `pojazdy-legion` (`VEHICLE_NAME_MAP` w `app/pipeline.py`,
+dopasowanie po fragmencie nazwy z `metadata.yaml`; klasy bez dopasowania są pomijane):
+
+| id EVdet | nazwa | nasza klasa |
+|---|---|---|
+| 0 | police force | 0 policja |
+| 1 | emergency medical services | 2 pogotowie |
+| 2 | car | 4 zwykly |
+| 3 | motorcycle | 4 zwykly |
+| 4 | fire department | 1 straz_pozarna |
+| 5 | bus | 4 zwykly |
+| 6 | rescue vehicle | 3 inne_sluzby |
+| 7 | truck | 4 zwykly |
+| 8 | military vehicle | 4 zwykly (w danych EVdet to pojazdy wojskowe bez sygnałów) |
+
+Model pojazdów może mieć wejście 640 albo 1024; `PojazdyDetector` bierze `imgsz` z
+`metadata.yaml` modelu. Mapowanie działa w backendzie OpenVINO (domyślny w trybie `pojazdy`);
+DL Streamer (`POJAZDY_AUTO_BACKEND=auto`) bierze klasy modelu bez mapowania. W UI: pozycje
+„EVdet (internet, 640)” i „EVdet (internet, 1024)” na liście „Model pojazdów”.
+
+Pomiar: Core Ultra 7 165U, NPU, `scripts/pomiar_belki.py` z ustawieniami domyślnymi,
+24 filmy z `/srv/filmy/filmy_flat`, zmienia się tylko `VEHICLE_MODEL`. Wiersz Legion
+z tego samego przebiegu jest identyczny z wierszem „domyślne” w tabeli wyżej. Komórka:
+pierwsza klatka z alarmem / klatki z alarmem („–” = brak alarmu).
+
+| Film | Legion | EVdet 640 | EVdet 1024 |
+|---|---|---|---|
+| 1 | – / 0 | – / 0 | – / 0 |
+| 2 | – / 0 | – / 0 | – / 0 |
+| 3s | 18 / 158 | 24 / 145 | 23 / 144 |
+| 4s | 57 / 121 | 16 / 146 | 21 / 157 |
+| 5s | 6 / 232 | 26 / 114 | 24 / 141 |
+| 6s | 37 / 160 | – / 0 | – / 0 |
+| 7s | 16 / 93 | 14 / 98 | 14 / 97 |
+| 8s | 10 / 208 | 10 / 208 | 11 / 207 |
+| 9s | 60 / 100 | 74 / 85 | 67 / 85 |
+| 10s | 10 / 83 | 10 / 74 | 22 / 53 |
+| 11s | 11 / 207 | 101 / 98 | 227 / 49 |
+| 12s | 8 / 190 | 8 / 190 | 8 / 177 |
+| 13s | 8 / 125 | 9 / 101 | 9 / 85 |
+| 14s | 12 / 177 | 95 / 3 | – / 0 |
+| 15s | 6 / 263 | 36 / 219 | 56 / 212 |
+| 16s | 11 / 144 | 52 / 103 | 75 / 80 |
+| 17s | 9 / 150 | 12 / 147 | 29 / 130 |
+| 18s | 24 / 33 | 24 / 33 | 54 / 3 |
+| 19s | 365 / 34 | 365 / 34 | 87 / 66 |
+| 20s | 11 / 204 | 19 / 137 | 11 / 180 |
+| 21s | 61 / 240 | 201 / 68 | 150 / 84 |
+| 23s | 10 / 101 | 8 / 103 | 8 / 103 |
+| 24s | 10 / 115 | 54 / 85 | 52 / 51 |
+| najszybsza_w_historii | 434 / 68 | – / 0 | – / 0 |
+| Klatki z alarmem, suma | 3206 | 2191 | 2104 |
+| Belka / alarm | 2199/3206 (68,6%) | 1619/2191 (73,9%) | 1411/2104 (67,1%) |
+| FPS łącznie / najwolniejszy film | 35,5 / 28,0 | 16,4 / 12,7 | 8,5 / 6,2 |
+
+FPS = suma klatek / suma czasu `process_video` (z wczytaniem modeli i zapisem wideo). Na
+laptopie działały w tym czasie dwa inne procesy Streamlit (ok. 45% i 20% jednego rdzenia).
+
+Decyzja: domyślnym modelem pojazdów zostaje Legion. EVdet daje wcześniejszy pierwszy alarm
+na 4s (16 i 21 zamiast 57), a EVdet 1024 na 19s (87 zamiast 365); na 7s i 23s o 2 klatki
+wcześniej. Pierwszy alarm jest później na 14 z 22 filmów ze służbą (EVdet 640) i na 15 z 22
+(EVdet 1024); na 6s, 14s (1024) i najszybsza_w_historii nie ma go wcale, na 11s, 21s, 24s
+pojawia się 42–216 klatek później. EVdet (YOLOv8m) jest 2–4 razy wolniejszy
+od Legiona (YOLO11n). Fałszywych alarmów na 1.mp4 i 2.mp4 nie ma w żadnym wariancie.
+
 ### Stan
 
 | Element | Stan |
@@ -459,7 +537,8 @@ rozstrzygnąć, czy belka świeci:
 | Model pojazdów Szymona (`pojazdy-szymon-n640-20261201`, YOLO11n) | w `models/`, nie domyślny: 0 alarmów na 3s, 4s, 5s, 6s (tabela wyżej) |
 | Detektor belki Szymona (`lightbar-szymon-n640-20261201`) | w `models/` do porównań (`LIGHTBAR_MODEL`, argument `lightbar_model`); nie mierzony w potoku |
 | Daleko i małe pojazdy (4s tunel, 21s, 19s, najszybsza_w_historii) | pierwszy alarm nadal późno; do zrobienia: drugie przejście detektora na kafelkach |
-| Testy `uv run pytest` | 65 testów bez modeli |
+| Model pojazdów EVdet z internetu (640, 1024) | wybieralny (`VEHICLE_MODEL`, UI), nie domyślny: późniejszy pierwszy alarm na 14 (640) i 15 (1024) z 22 filmów ze służbą, 16,4 i 8,5 FPS na NPU |
+| Testy `uv run pytest` | 75 testów bez modeli |
 
 Znane ograniczenia: `pojazdy-legion` rozpoznaje klasę `zwykly` słabo (mAP50 0,26), więc
 część zwykłych aut ze światłami stop dostaje typ służby i przechodzi bramkę; lampy w grillu lub zderzaku (poniżej górnych 40% ramki) nie są
