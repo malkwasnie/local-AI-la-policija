@@ -29,7 +29,7 @@ ACCENT_COLOR = "#4DB3FF"
 NEUTRAL_COLOR = "#B8C2CF"
 ROOT = Path(__file__).resolve().parent
 # Domyślny model pojazdów (klucz z VEHICLE_MODELS); do zmiany po pomiarze.
-DOMYSLNY_MODEL_POJAZDOW = "Szymon 4070 (nowy)"
+DOMYSLNY_MODEL_POJAZDOW = "Legion"  # pomiar 24 filmow (MIN-39): Szymon 4070 bez alarmu na 3s, 4s, 5s, 6s
 
 # Modele pojazdów: etykieta -> silnik, tryb, katalog modelu (None = bez własnego pliku).
 VEHICLE_MODELS = {
