@@ -56,7 +56,7 @@ Backend Intel DL Streamer: `INTEL_PIPELINE_BACKEND=dlstreamer` uruchamia `start-
 Zestawy testowe:
 
 - Zestaw z repo `dane-wideo-sluzby`: 12 klipów w `dane/filmy/` (poza git) z etykietami segmentów `sluzby` / `negatyw` w `dane/filmy/segmenty.csv` (granice segmentów ±1–3 s). Lista plików: `docs/diagnostyka/podsumowanie.md`.
-- Filmy zespołu na laptopie Intel: 24 filmy w `/srv/filmy/filmy_flat`. `1.mp4` i `2.mp4` są bez służb, `18s.mp4` jest nieokreślony, w pozostałych służba jest od początku.
+- Filmy zespołu na laptopie Intel: 24 filmy w `/srv/filmy/filmy_flat`. Etykiety segmentów: `docs/pomiar-intel/segmenty-zespol.csv`. Film `1`: radiowóz stoi ze zgaszonymi światłami (`negatyw`). Film `2`: brak służb. Film `5s`: służby 0–4,0 s, `negatyw` od 4,7 s. Film `najszybsza_w_historii`: służby od 8,0 s. Film `18s` jest pominięty. Pozostałe 18 filmów: służby przez cały film. Etykiety są na poziomie segmentów, nie klatek.
 
 Pomiar silnika na filmach (zapisuje `wyniki.csv`, MP4 i JSON do katalogu wyjściowego; gdy obok filmów leży `segmenty.csv`, dolicza klatki z alarmem w segmentach `sluzby` i `negatyw`; model i progi wybierają zmienne środowiskowe):
 
@@ -94,7 +94,22 @@ python scripts/diagnostyka_klatek.py --filmy dane/filmy \
 | `--tylko` | ogranicza do wskazanych filmów (nazwy bez `.mp4`) |
 | `--przelicz` | tylko przelicza `podsumowanie.md` z CSV w `--wyjscie` |
 
-Przed wpięciem każdego nowego modelu do potoku uruchom oba skrypty na filmach. mAP na własnym zbiorze walidacyjnym nie wykrywa modelu, który na filmach nie rozpoznaje służb (patrz Wyniki).
+Zestawienie wariantów (`scripts/zestawienie_wariantow.py`): czyta podkatalogi wariantów z `wyniki.csv` i JSON-ami (albo `alarmy.csv`) i liczy alarmy od nowa według `segmenty.csv`, więc poprawka etykiet nie wymaga powtórki pomiaru. Wynik to tabele Markdown na stdout.
+
+```bash
+python scripts/zestawienie_wariantow.py docs/pomiar-intel \
+  --segmenty docs/pomiar-intel/segmenty-zespol.csv --filmy
+```
+
+| Argument | Znaczenie |
+|---|---|
+| `katalog` | katalog z podkatalogami wariantów (w każdym `wyniki.csv` i `<film>.json` albo `alarmy.csv`) |
+| `--segmenty` | plik CSV z kolumnami `film,typ,start_s,koniec_s` (typ: `sluzby` albo `negatyw`); wymagany |
+| `--filmy` | dopisuje tabelę film x wariant (klatki z alarmem w `sluzby`, opóźnienie alarmu) |
+| `--kolejnosc` | warianty i ich kolejność w tabelach, nazwy podkatalogów po przecinku |
+| `--zapisz` | kopiuje `wyniki.csv` i zapisuje `alarmy.csv` (ciąg 0/1 na klatkę) do podanego katalogu |
+
+Przed wpięciem każdego nowego modelu do potoku uruchom skrypty pomiarowe na filmach. mAP na własnym zbiorze walidacyjnym nie wykrywa modelu, który na filmach nie rozpoznaje służb (patrz Wyniki).
 
 ## Format wyjścia
 
@@ -137,7 +152,7 @@ Dane z plików `metadata.yaml`. Wszystkie eksporty: format OpenVINO, kształt st
 | `lightbar/best_openvino_model` | YOLO11n | 640x640 | FP32 | 2 klasy belki | douczanie YOLO11, eksport 2026-12-01 | niewpięty domyślnie |
 | `pojazdy-1280px/best_openvino_model` | YOLO11n | 1280x1280 | FP32 | 5 klas pojazdów | gałąź `model-yolo11-pojazdy-1280px`, eksport 2026-12-02 | porównanie na filmach; odrzucony jako domyślny (Wyniki) |
 | `pojazdy-1280px-736x1280-fp16_openvino_model` | YOLO11n | 736x1280 | FP16 | 5 klas pojazdów | wagi `yolo11-pojazdy-1280px.pt` (1280 px, wagi douczone) | porównanie na filmach; odrzucony jako domyślny (Wyniki) |
-| `pojazdy-legion-n640-736x1280-fp16_openvino_model` | YOLO11n | 736x1280 | FP16 | 5 klas pojazdów | wagi Legiona `pojazdy-legion-n640-20261201.pt` bez treningu, eksport `yolo export format=openvino imgsz=736,1280 quantize=16` (ultralytics 8.4.224) | kandydat na `VEHICLE_MODEL` (Legion 736x1280) |
+| `pojazdy-legion-n640-736x1280-fp16_openvino_model` | YOLO11n | 736x1280 | FP16 | 5 klas pojazdów | wagi Legiona `pojazdy-legion-n640-20261201.pt` bez treningu, eksport `yolo export format=openvino imgsz=736,1280 quantize=16` (ultralytics 8.4.224) | opcja: `VEHICLE_MODEL=... LIGHTBAR_MODE=wycinki`; nie jest domyślny (Wyniki) |
 | `yolo26n-512px-40ep_openvino_model` | YOLO26n | 512x512 | FP32 | `policja, straz_pozarna, pogotowie, lightbar` | trening 40 epok | backend DL Streamer |
 
 W dalszym tekście: „Legion n640” to model domyślny, „1280 px (wagi douczone)” to eksporty z `pojazdy-1280px`, „Legion 736x1280” to eksport wag Legiona bez treningu.
@@ -164,6 +179,8 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 ## Wyniki
 
 Wniosek: model 1280 px (wagi douczone, gałąź `model-yolo11-pojazdy-1280px`) nie nadaje się na domyślny. Klasy służb mają na filmach wynik bliski zera, a te same pojazdy dostają klasę `zwykly`. mAP z README tego modelu (0,920) tego nie pokazuje, bo jest liczony na innym zbiorze niż filmy. Przyczyna po stronie treningu lub zbioru nie została zbadana (nieustalone). Eksport i mapowanie współrzędnych są poprawne: eksporty B i C są zgodne, a ramki leżą na pojazdach.
+
+Legion 736x1280 (te same wagi co Legion n640, eksport bez treningu) na 24 filmach zespołu na NPU daje 3114 klatek z alarmem w segmentach `sluzby` wobec 3263 w ustawieniach domyślnych (−4,6%), alarm we wszystkich 21 filmach i 38,9 wobec 36,6 kl./s. Zyskuje na pojazdach dalekich, traci na bliskich (film `24s`: alarm 2,5 s później). Decyzja: ustawienia domyślne zostają jak w `test-jakub-pipeline-v2` (Legion n640, zoom, belka na kadrze). Legion 736x1280 jest opcją włączaną zmiennymi (`VEHICLE_MODEL=... LIGHTBAR_MODE=wycinki`); liczby w sekcji „Pomiar na filmach zespołu”.
 
 ### Walidacja modelu 1280 px (własny zbiór modelu)
 
@@ -239,24 +256,156 @@ Obraz 6. minneapolis, klatka 360, segment `negatyw` przy granicy. Legion: `pogot
 
 ### Diagnostyka na klatkach z filmów zespołu
 
-Te same modele (Legion n640, 1280 px, Legion 736x1280) na klatkach z 24 filmów zespołu.
+Te same trzy modele pojazdów na co 10. klatce 24 filmów zespołu (surowe pliki, laptop Intel, CPU, `scripts/diagnostyka_klatek.py`): jeden przebieg na pełnym kadrze, bez zoomu, śledzenia i belki. 501 klatek w segmentach `sluzby`, 92 w `negatyw`. Etykiety do tej diagnostyki mówią o obecności pojazdu służb w filmie, nie o stanie świateł: filmy `1` i `2` to `negatyw`, `18s` jest pominięty, pozostałe są w całości `sluzby`. Wyniki z rozbiciem na filmy: [docs/pomiar-intel/diagnostyka-klatek-zespol.md](docs/pomiar-intel/diagnostyka-klatek-zespol.md).
 
-<!-- DO UZUPELNIENIA: KLATKI-ZESPOL -->
+| Model | Klatki `sluzby` z ramką służb ≥ 0,25 | Klatki `sluzby` z ramką służb ≥ 0,44 | Klatki `sluzby` z ramką `zwykly` ≥ 0,44 | Klatki `sluzby` bez żadnej ramki ≥ 0,25 | Klatki `negatyw` z ramką służb ≥ 0,44 | Średni czas inferencji, CPU (ms) |
+|---|---|---|---|---|---|---|
+| A: Legion n640 (640x640) | 85.4% (428/501) | 79.0% (396/501) | 7.8% (39/501) | 7.8% (39/501) | 9.8% (9/92) | 58.8 |
+| C: 1280 px, wagi douczone (736x1280) | 36.3% (182/501) | 31.9% (160/501) | 70.5% (353/501) | 4.6% (23/501) | 5.4% (5/92) | 120.7 |
+| D: Legion 736x1280 | 90.0% (451/501) | 83.6% (419/501) | 16.2% (81/501) | 7.6% (38/501) | 18.5% (17/92) | 121.0 |
+
+- Model 1280 px (wagi douczone) daje ramkę służb w 31,9% klatek wobec 79,0% dla Legion n640, a w 70,5% klatek oznacza pojazd jako `zwykly`. Na filmach zespołu wypada lepiej niż na zestawie `dane-wideo-sluzby` (0,0%), ale ponad dwukrotnie gorzej niż Legion n640.
+- Legion 736x1280 w jednym przebiegu daje ramkę służb w 83,6% klatek wobec 79,0% dla Legion n640. Zysk jest tam, gdzie pojazd jest daleko albo mały w kadrze: `3s` 24/25 wobec 9/25 klatek, `4s` 12/19 wobec 7/19, `7s` 12/12 wobec 7/12, `najszybsza_w_historii` 35/56 wobec 27/56. Strata jest w `24s`: 2/14 wobec 11/14 (karetka blisko, zasłonięta autami).
+- Legion 736x1280 częściej daje ramkę służb tam, gdzie służb nie ma: w filmie `2` 5/43 wobec 3/43 klatek. W filmie `1` (12/49 wobec 6/49) część ramek to stojący radiowóz, czyli poprawna detekcja pojazdu.
+- Czas jednego przebiegu na CPU laptopa: 58,8 ms (640x640) i 121 ms (736x1280), mierzony przy innych zadaniach działających na laptopie.
+
+W pełnym potoku (niżej) przewagę większego wejścia na klatkach wyrównuje przejście „zoom” i śledzenie w ustawieniach domyślnych.
 
 ### Pomiar na filmach zespołu (laptop Intel, NPU)
 
-Test dymny na laptopie Intel Core Ultra 7 165U, OpenVINO 2026.5, urządzenie NPU, film `15s.mp4` (269 klatek), model Legion 736x1280 (pojazdy 736x1280, belka 640):
+Sprzęt i metoda: laptop Intel Core Ultra 7 165U, OpenVINO 2026.5, urządzenie NPU, 2026-12-02. 24 filmy zespołu z `/srv/filmy/filmy_flat` (5903 klatki, 30 kl./s). Każdy wariant to jedno przejście `scripts/pomiar_filmow.py --urzadzenie NPU --bez-syreny` po wszystkich filmach, warianty po kolei. Przed startem na laptopie nie działał inny pomiar. Od około 06:42 działały na nim równolegle inne zadania (aplikacja Streamlit innej osoby z zespołu, do 80% jednego rdzenia CPU, oraz krótkie testy DL Streamer), więc FPS wariantów `legion-736x1280-conf34-wycinki-NPU` i `legion-736x1280-zoom-wycinki-NPU` jest zaniżony. Liczba klatek z alarmem nie zależy od obciążenia, bo potok przetwarza każdą klatkę. Wyniki na klatkę i tabele źródłowe: `docs/pomiar-intel/<wariant>/` (`wyniki.csv`, `alarmy.csv`), pełna tabela film x wariant: [docs/pomiar-intel/zestawienie.md](docs/pomiar-intel/zestawienie.md).
 
-| Miara | Wartość |
+Etykiety filmów: [docs/pomiar-intel/segmenty-zespol.csv](docs/pomiar-intel/segmenty-zespol.csv). Powstały po obejrzeniu 6 klatek z każdego filmu (arkusze niżej), nie klatka po klatce:
+
+| Film | Etykieta | Uzasadnienie |
+|---|---|---|
+| `1` | `negatyw`, cały film | radiowóz stoi przy drodze ze zgaszonymi światłami (kontrola drogowa) |
+| `2` | `negatyw`, cały film | brak służb w kadrze |
+| `5s` | `sluzby` 0–4,0 s, `negatyw` od 4,7 s | światła radiowozu gasną około klatki 125, potem radiowóz stoi |
+| `najszybsza_w_historii` | `sluzby` od 8,0 s | karetka wjeżdża w kadr około klatki 240, daleko; wcześniejsza część nieoznaczona |
+| `18s` | pominięty | zespół oznaczył go jako nieokreślony |
+| pozostałe 18 filmów | `sluzby`, cały film | pojazd służb z włączonymi światłami od początku |
+
+`emergency_active` wymaga pojazdu służb i migającej belki, dlatego radiowóz ze zgaszonymi światłami jest negatywem. W segmencie `sluzby` pojazd bywa zasłonięty albo poza kadrem, więc 100% klatek z alarmem nie jest osiągalne. Liczby służą do porównania wariantów między sobą.
+
+![Radiowóz w filmie 1: stoi przy drodze, belka zgaszona, klatki 205–255](docs/pomiar-intel/1_radiowoz_zgaszone_swiatla.jpg)
+
+Film `1`, klatki 205–255: radiowóz ze zgaszoną belką. Alarm w tym filmie jest fałszywy.
+
+![Film 5s, klatki 50–150: belka radiowozu świeci do około klatki 120, potem gaśnie](docs/pomiar-intel/5s_swiatla_gasna.jpg)
+
+Film `5s`, klatki 50–150: belka świeci do około klatki 120, potem gaśnie.
+
+Warianty (nazwa = podkatalog w `docs/pomiar-intel/`):
+
+| Wariant | Zmienne środowiskowe |
 |---|---|
-| FPS całego potoku | 32,4 kl./s |
-| Średni czas na klatkę z detekcją | 35,5 ms |
-| Klatki z alarmem | 260 |
-| Pierwszy alarm | klatka 9 |
+| `n640-zoom-NPU` | brak, ustawienia domyślne (Legion n640, zoom, belka na kadrze) |
+| `n640-zoom-wycinki-NPU` | `LIGHTBAR_MODE=wycinki` |
+| `legion-736x1280-NPU` | `VEHICLE_MODEL=models/pojazdy-legion-n640-736x1280-fp16_openvino_model` (zoom wyłącza się sam) |
+| `legion-736x1280-conf34-NPU` | jak wyżej + `VEHICLE_CONF=0.34` |
+| `legion-736x1280-wycinki-NPU` | Legion 736x1280 + `LIGHTBAR_MODE=wycinki` |
+| `legion-736x1280-conf34-wycinki-NPU` | Legion 736x1280 + `VEHICLE_CONF=0.34` + `LIGHTBAR_MODE=wycinki` |
+| `legion-736x1280-zoom-wycinki-NPU` | Legion 736x1280 + `PIPELINE_ZOOM=1` + `LIGHTBAR_MODE=wycinki` |
+| `1280px-736x1280-NPU` | `VEHICLE_MODEL=models/pojazdy-1280px-736x1280-fp16_openvino_model` (1280 px, wagi douczone) |
 
-Wejście prostokątne 736x1280 kompiluje się i działa na NPU. Test dotyczy jednego filmu.
+Wynik. Opóźnienie alarmu to liczba klatek od początku segmentu `sluzby` do pierwszej klatki z alarmem. FPS dotyczy całego potoku z zapisem MP4, bez analizy syreny.
 
-<!-- DO UZUPELNIENIA: POMIAR-INTEL -->
+| Wariant | Klatki z alarmem w segmentach `sluzby` | Filmy z alarmem | Mediana opóźnienia alarmu (klatki) | Alarm w ciągu 15 klatek (0,5 s) | Klatki z alarmem w segmentach `negatyw` | Filmy `negatyw` z alarmem | FPS łącznie / najwolniejszy film | ms na klatkę z detekcją |
+|---|---|---|---|---|---|---|---|---|
+| `n640-zoom-NPU` | 3263 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 36.6 / 29.3 | 42.6 |
+| `n640-zoom-wycinki-NPU` | 3257 / 4312 | 21/21 | 14 | 11 | 72 / 1273 | 1/3 | 38.9 / 30.4 | 38.6 |
+| `legion-736x1280-NPU` | 3114 / 4312 | 21/21 | 15 | 11 | 54 / 1273 | 1/3 | 38.9 / 31.7 | 38.8 |
+| `legion-736x1280-conf34-NPU` | 3113 / 4312 | 21/21 | 15 | 11 | 25 / 1273 | 1/3 | 37.7 / 31.5 | 39.1 |
+| `legion-736x1280-wycinki-NPU` | 3141 / 4312 | 21/21 | 18 | 10 | 7 / 1273 | 1/3 | 37.5 / 28.7 | 40.9 |
+| `legion-736x1280-conf34-wycinki-NPU` | 3204 / 4312 | 21/21 | 18 | 10 | 30 / 1273 | 2/3 | 31.4 / 23.2 | 47.3 |
+| `legion-736x1280-zoom-wycinki-NPU` | 3280 / 4312 | 21/21 | 15 | 11 | 97 / 1273 | 3/3 | 21.9 / 11.0 | 75.7 |
+| `1280px-736x1280-NPU` | 1360 / 4312 | 15/21 | 35 | 7 | 17 / 1273 | 1/3 | 45.6 / 35.9 | 33.1 |
+
+Wszystkie filmy, cztery warianty (komórka: klatki z alarmem w `sluzby` / opóźnienie alarmu w klatkach; „neg.” to klatki z alarmem w segmencie `negatyw`):
+
+| Film | `n640-zoom-NPU` | `legion-736x1280-NPU` | `legion-736x1280-wycinki-NPU` | `1280px-736x1280-NPU` |
+|---|---|---|---|---|
+| 1 | neg. 13 | neg. 54 | neg. 0 | neg. 17 |
+| 10s | 79 / 14 | 79 / 14 | 79 / 14 | 0 / brak |
+| 11s | 199 / 9 | 179 / 12 | 178 / 10 | 97 / 39 |
+| 12s | 183 / 8 | 187 / 8 | 192 / 6 | 128 / 8 |
+| 13s | 124 / 6 | 127 / 6 | 127 / 6 | 107 / 6 |
+| 14s | 177 / 8 | 150 / 13 | 155 / 8 | 35 / 158 |
+| 15s | 260 / 9 | 260 / 9 | 260 / 9 | 260 / 9 |
+| 16s | 137 / 18 | 137 / 18 | 135 / 20 | 5 / 76 |
+| 17s | 149 / 10 | 149 / 10 | 141 / 18 | 101 / 10 |
+| 19s | 139 / 58 | 177 / 94 | 161 / 95 | 12 / 147 |
+| 2 | neg. 6 | neg. 0 | neg. 0 | neg. 0 |
+| 20s | 193 / 14 | 201 / 14 | 201 / 14 | 56 / 14 |
+| 21s | 272 / 18 | 204 / 39 | 249 / 39 | 70 / 74 |
+| 23s | 95 / 16 | 95 / 16 | 97 / 14 | 44 / 45 |
+| 24s | 96 / 17 | 25 / 92 | 25 / 92 | 36 / 35 |
+| 3s | 231 / 18 | 232 / 18 | 203 / 47 | 0 / brak |
+| 4s | 42 / 21 | 71 / 61 | 77 / 59 | 0 / brak |
+| 5s | 102 / 18; neg. 18 | 52 / 20; neg. 0 | 64 / 20; neg. 7 | 0 / brak; neg. 0 |
+| 6s | 238 / 41 | 238 / 37 | 227 / 46 | 0 / brak |
+| 7s | 105 / 7 | 105 / 7 | 105 / 7 | 105 / 7 |
+| 8s | 194 / 24 | 208 / 10 | 208 / 10 | 207 / 10 |
+| 9s | 135 / 34 | 135 / 15 | 158 / 19 | 0 / brak |
+| najszybsza_w_historii | 113 / 152 | 103 / 149 | 99 / 145 | 97 / 153 |
+
+Wnioski:
+
+1. Model 1280 px (wagi douczone) daje 1360 klatek z alarmem wobec 3263 w ustawieniach domyślnych i alarm w 15 z 21 filmów. Bez alarmu zostają wszystkie cztery filmy z radiowozami (`3s`, `4s`, `5s`, `6s`) oraz `9s` i `10s`. Potwierdza to diagnostykę na klatkach: model nie nadaje się do potoku.
+2. Legion 736x1280 (te same wagi, większe wejście, jeden przebieg) wychodzi blisko ustawień domyślnych: 3114 wobec 3263 klatek z alarmem (−4,6%), alarm we wszystkich 21 filmach, 38,9 wobec 36,6 kl./s. Zyskuje na pojazdach dalekich: `19s` 177 wobec 139 klatek, `4s` 71 wobec 42, w `8s` alarm o 14 klatek wcześniej, w `9s` o 19. Traci na pojazdach bliskich i częściowo zasłoniętych: `24s` 25 wobec 96 klatek i alarm 75 klatek (2,5 s) później, `21s` 204 wobec 272 i alarm 21 klatek później.
+3. Strata w `24s`: karetka zajmuje dużą część kadru, a model w 736x1280 nie daje dla niej ramki (obraz niżej, klatka 80). Prawdopodobna przyczyna: wagi były trenowane w 640 px, więc w wejściu 1280 px ten sam pojazd ma dwukrotnie większy wymiar w pikselach niż w treningu. Obniżenie progu do 0,34 tego nie zmienia (3113 klatek, `24s` 26 klatek). W ustawieniach domyślnych czerwona ramka z alarmem w klatkach 20 i 35 obejmuje auta na pierwszym planie, a nie samą karetkę.
+4. Fałszywe alarmy ustawień domyślnych: 13 klatek w filmie `1` (radiowóz ze zgaszonymi światłami), 6 klatek w filmie `2` (brak służb), 18 klatek w `5s` po zgaszeniu belki. Legion 736x1280 ma 54 klatki w filmie `1` i 0 w pozostałych.
+5. `LIGHTBAR_MODE=wycinki` usuwa alarmy w filmach `1` i `2` przy obu modelach pojazdów. Z modelem Legion n640 daje za to 72 klatki alarmu w `5s` po zgaszeniu belki (wobec 18). Z modelem Legion 736x1280 daje najmniej fałszywych alarmów ze wszystkich wariantów (7 klatek, wszystkie w `5s` tuż po zgaszeniu belki) przy 3141 klatkach z alarmem, ale w `3s` alarm przychodzi 29 klatek później niż w ustawieniach domyślnych, a `24s` zostaje bez zmian (25 klatek).
+6. W `najszybsza_w_historii` każdy wariant podnosi alarm 135–153 klatki (około 5 s) po wjeździe karetki w kadr. Karetka jest daleko i widziana z góry; większe wejście tego nie poprawia (149 wobec 152 klatek).
+7. Pozostałe kombinacje z modelem Legion 736x1280 też nie spełniają kryterium. Próg 0,34 z belką na wycinkach: 3204 klatki z alarmem i 30 fałszywych (23 w filmie `1`). Dodatkowy zoom z belką na wycinkach: 3280 klatek z alarmem (o 17 więcej niż ustawienia domyślne) i alarm w `24s` po 47 klatkach, ale 97 fałszywych klatek w trzech filmach i dwa przebiegi modelu 736x1280 na klatkę z detekcją (75,7 ms wobec 42,6 ms, przy obciążonym laptopie).
+
+![Film 24s, klatki 20, 35, 60, 80: u góry ustawienia domyślne, u dołu Legion 736x1280](docs/pomiar-intel/24s_pasek_n640zoom_i_legion736.jpg)
+
+Film `24s`, klatki 20, 35, 60, 80. Góra: ustawienia domyślne (czerwona ramka z alarmem obejmuje też auta na pierwszym planie). Dół: Legion 736x1280 (w klatce 80 brak ramki mimo dobrze widocznej karetki).
+
+![Film 5s, klatka 200: ustawienia domyślne oznaczają białe auto jako policję, Legion 736x1280 nie](docs/pomiar-intel/5s_kl200_n640zoom_i_legion736.jpg)
+
+Film `5s`, klatka 200 (belka zgaszona). Lewa: ustawienia domyślne oznaczają także białe auto cywilne jako `POLICJA`. Prawa: Legion 736x1280 oznacza tylko radiowóz.
+
+![Film 1, klatka 230: oba warianty wykrywają stojący radiowóz, ustawienia domyślne dodatkowo ramkę przy barierce](docs/pomiar-intel/1_kl230_n640zoom_i_legion736.jpg)
+
+Film `1`, klatka 230. Oba warianty wykrywają stojący radiowóz (`nie miga`); ustawienia domyślne dają dodatkową ramkę przy barierce.
+
+![Film najszybsza_w_historii, klatki 240–392: karetka daleko w kadrze, alarm dopiero w klatce 392](docs/pomiar-intel/najszybsza_karetka_w_kadrze.jpg)
+
+Film `najszybsza_w_historii`, klatki 240–392 (wycinek kadru): karetka jest w kadrze od klatki 240, alarm w ustawieniach domyślnych pojawia się w klatce 392.
+
+Decyzja: ustawienia domyślne zostają takie jak w `test-jakub-pipeline-v2` (Legion n640, zoom, belka na kadrze). Kryterium zmiany modelu domyślnego było: nie traci alarmów względem n640 i nie daje alarmu w filmach bez służb. Żaden wariant nie spełnia obu warunków naraz. Najbliżej jest Legion 736x1280 z belką na wycinkach: 0 klatek alarmu w filmach `1` i `2`, ale o 122 klatki alarmu mniej (−3,7%) i późny alarm w `24s` i `3s`. Włączenie tego wariantu bez zmiany kodu:
+
+```bash
+VEHICLE_MODEL=models/pojazdy-legion-n640-736x1280-fp16_openvino_model LIGHTBAR_MODE=wycinki ./start-app.sh
+```
+
+Sprawdzenie nowego modelu na laptopie Intel (katalog `/home/intel/projekty/pomiar-kuba1280` ma już silnik, skrypty, dowiązania do filmów i wyniki wariantów z tabeli):
+
+```bash
+cd /home/intel/projekty/pomiar-kuba1280
+PY=/home/intel/projekty/pomiar-min40/.venv/bin/python
+VEHICLE_MODEL=models/<nowy_model>_openvino_model $PY scripts/pomiar_filmow.py \
+  --filmy filmy --wyjscie wyniki/<nazwa>-NPU --urzadzenie NPU --etykieta <nazwa>-NPU --bez-syreny
+$PY scripts/zestawienie_wariantow.py wyniki --segmenty segmenty-zespol.csv --filmy \
+  --kolejnosc n640-zoom-NPU,<nazwa>-NPU
+```
+
+Jedno przejście po 24 filmach trwa na NPU około 2,5 minuty.
+
+
+
+Arkusze stykowe filmów zespołu (6 klatek z każdego filmu; wycinek wokół pojazdu tam, gdzie ustawienia domyślne dały alarm, napis `ALARM` to wynik tego wariantu):
+
+![Filmy 1, 2, 3s, 4s, 5s, 6s](docs/pomiar-intel/filmy_zespolu_arkusz_1.jpg)
+
+![Filmy 7s–12s](docs/pomiar-intel/filmy_zespolu_arkusz_2.jpg)
+
+![Filmy 13s–18s](docs/pomiar-intel/filmy_zespolu_arkusz_3.jpg)
+
+![Filmy 19s, 20s, 21s, 23s, 24s, najszybsza_w_historii](docs/pomiar-intel/filmy_zespolu_arkusz_4.jpg)
 
 ## Fine-tuning modelu 1280 px
 
@@ -264,9 +413,10 @@ Wniosek z pomiarów:
 
 - Douczanie na zbiorze, z którego powstał model 1280 px, dało model, który na filmach nie rozpoznaje służb. Każdy nowy model trzeba sprawdzić `scripts/diagnostyka_klatek.py` i `scripts/pomiar_filmow.py` na filmach, zanim trafi do potoku, bo mAP na własnym zbiorze walidacyjnym tego nie wykrywa.
 - Kolejne douczanie robić na zbiorze Legiona (`C:\miniony\pojazdy\data.yaml`), z którego pochodzi model działający na filmach.
-- Najtańszy wariant, bez treningu: te same wagi Legiona wyeksportowane w 736x1280 (`models/pojazdy-legion-n640-736x1280-fp16_openvino_model`).
+- Wariant bez treningu, te same wagi Legiona w 736x1280 (`models/pojazdy-legion-n640-736x1280-fp16_openvino_model`), dał na NPU 3114 wobec 3263 klatek z alarmem (−4,6%). Zysk jest na pojazdach dalekich (`19s`, `4s`, `8s`, `9s`), strata na bliskich (`24s`: alarm 2,5 s później). Prawdopodobna przyczyna: wagi widziały w treningu (640 px) pojazdy o połowę mniejsze w pikselach. Wniosek dla treningu: douczać w `imgsz=1280` z augmentacją skali (`scale=0.9` w komendzie niżej), żeby model widział w tym wejściu pojazdy i małe, i duże.
+- Kryterium przyjęcia nowego modelu (24 filmy zespołu, NPU, wynik wariantu `n640-zoom-NPU`): co najmniej 3263 klatki z alarmem w segmentach `sluzby`, nie więcej niż 37 klatek alarmu w segmentach `negatyw`, alarm we wszystkich 21 filmach z segmentem `sluzby`.
 
-Dotychczasowe treningi szły na ustawieniach domyślnych Ultralytics: `optimizer=auto` (AdamW, lr0 0,00111), 60 epok, batch 16–32, `scale` 0,5–0,7. `optimizer=auto` ignoruje podane `lr0`, więc optymalizator musi być jawny. Zbiór to zdjęcia z dużymi pojazdami, a problemem są pojazdy dalekie, dlatego ogólny mAP nie rośnie.
+Dotychczasowe treningi szły na ustawieniach domyślnych Ultralytics: `optimizer=auto` (AdamW, lr0 0,00111), 60 epok, batch 16–32, `scale` 0,5–0,7. `optimizer=auto` ignoruje podane `lr0`, więc optymalizator musi być jawny. Hipoteza (nie była mierzona): zbiór to zdjęcia z dużymi pojazdami, a problemem są pojazdy dalekie, dlatego ogólny mAP nie rośnie.
 
 Trening (Legion: `data=C:\miniony\pojazdy\data.yaml`; wagi startowe: `best.pt` modelu `pojazdy-legion-n640`):
 
@@ -315,9 +465,10 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `models/pojazdy-1280px/` | wagi, eksport, wyniki walidacji i README modelu 1280 px |
 | `models/pojazdy-1280px-736x1280-fp16_openvino_model/`, `models/pojazdy-legion-n640-736x1280-fp16_openvino_model/` | eksporty prostokątne 736x1280 FP16 |
 | `.cache/openvino` | pamięć podręczna skompilowanych modeli (generowana) |
-| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach) |
+| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru) |
 | `docs/dysk-sieciowy.md` | dostęp do wspólnego dysku z danymi |
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
+| `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
 | `.streamlit/config.toml` | motyw interfejsu (katalog jest w `.gitignore`) |
 | `output_metadata.json`, `output_annotated.mp4` | wynik przykładowego uruchomienia, leżą w gałęzi |
@@ -333,11 +484,11 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | Eksporty prostokątne 736x1280 FP16 (1280 px wagi douczone, Legion 736x1280) | gotowe |
 | `scripts/pomiar_filmow.py`, `scripts/diagnostyka_klatek.py` | gotowe |
 | Diagnostyka na klatkach, zestaw `dane-wideo-sluzby` | gotowe |
-| Diagnostyka na klatkach z filmów zespołu | do uzupełnienia (znacznik KLATKI-ZESPOL) |
-| Pełny pomiar wariantów na 24 filmach zespołu i wybór modelu domyślnego | do uzupełnienia (znacznik POMIAR-INTEL) |
-| NPU z wejściem 736x1280 | zweryfikowane testem dymnym na `15s.mp4` (pełny pomiar: znacznik POMIAR-INTEL) |
-| iGPU | niezweryfikowane |
-| `LIGHTBAR_MODE=wycinki` | zaimplementowane, skuteczność w pomiarze (znacznik POMIAR-INTEL) |
+| Diagnostyka na klatkach z filmów zespołu | gotowe |
+| Pełny pomiar wariantów na 24 filmach zespołu (NPU) i wybór modelu domyślnego | gotowe, domyślny bez zmian |
+| NPU z wejściem 736x1280 | zweryfikowane pełnym pomiarem (38,9 kl./s całego potoku) |
+| iGPU i CPU | pomiar ustawień domyślnych w toku (2026-12-02) |
+| `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
 | Fine-tuning według procedury wyżej | niewykonane |
 
 Rozwój i testy poprawności: MacBook Air M1, tylko CPU. Docelowy sprzęt: laptop Intel Core Ultra 7 165U (CPU, iGPU, NPU), OpenVINO 2026.5.
@@ -351,6 +502,10 @@ Znane ograniczenia:
 - Panel „Telemetria Hardware” w `app.py` pokazuje stałe wartości NPU (78%) i iGPU (64%), nie pomiar. CPU i RAM są mierzone przez `psutil`.
 - Tytuł w `app.py` mówi o modelach 640 px, niezależnie od wybranego modelu.
 - Klasy `inne_sluzby` i `zwykly` są odrzucane przy detekcji; pojazd z inną służbą nie wywoła alarmu.
+- Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 13 klatek w filmie `1`, 18 klatek w `5s` po zgaszeniu belki.
+- Daleka karetka w `najszybsza_w_historii`: alarm około 5 s po wjeździe w kadr, w każdym wariancie.
+- JSON dla jury zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). W 5903 klatkach pomiaru nie ma ani jednej klatki z pojazdem bez `emergency_active`, więc wykryty pojazd służb bez migania nie trafia do JSON.
+- Etykiety filmów zespołu są na poziomie segmentów, nie klatek.
 - W gałęzi leży katalog `venv/` (Windows) i `output_annotated.mp4`.
 - `start-app.sh` sprawdza tylko import `cv2`, `openvino`, `streamlit`; brak `imageio_ffmpeg`, `psutil` albo `pandas` nie uruchomi doinstalowania zależności.
 
@@ -361,11 +516,11 @@ Znane ograniczenia:
 | Modele i ścieżki ze zmiennych `VEHICLE_MODEL`, `LIGHTBAR_MODEL` zamiast stałych w kodzie | podmiana modelu bez edycji kodu |
 | Rozmiar wejścia z `compiled.input(0).shape`, osobny letterbox dla każdego modelu | wersja v2 miała 640 wpisane na sztywno i jeden tensor dla obu modeli; pojazdy 1280 i belka 640 by się wywróciły |
 | Progi `VEHICLE_CONF`, `VEHICLE_CONF_ZOOM`, `LIGHTBAR_CONF` ze zmiennych | progi 0,44 / 0,34 / 0,20 były dobrane pod model n640 |
-| Przejście „zoom” sterowane `PIPELINE_ZOOM` (`auto`: wyłączone dla wejścia 1024 px i szerszego) | zoom to drugi pełny przebieg modeli (około 2x koszt); model 1280 widzi dalekie pojazdy w jednym przebiegu |
+| Przejście „zoom” sterowane `PIPELINE_ZOOM` (`auto`: wyłączone dla wejścia 1024 px i szerszego) | zoom to drugi pełny przebieg modeli (około 2x koszt); większe wejście widzi dalekie pojazdy w jednym przebiegu, ale wagi trenowane w 640 px gubią w nim pojazdy bliskie (film `24s`), dlatego domyślnie zostaje model 640 z zoomem |
 | Czas inferencji (`infer_ms`, `LAST_RUN`) i `CACHE_DIR` w `.cache/openvino` | FPS na ekranie zawiera kompilację, audio i x264; bez pamięci podręcznej NPU i iGPU kompilują modele przy każdym uruchomieniu |
 | Kontrola kolejności klas z `metadata.yaml` | inna kolejność dałaby błędne klasy bez komunikatu |
 | Eksporty prostokątne 736x1280 FP16 (1280 px wagi douczone i Legion 736x1280) | 44% wejścia kwadratu 1280x1280 to szare pasy dla wideo 16:9 |
-| `LIGHTBAR_MODE=wycinki` jako opcja | belka dalekiego auta ma kilka pikseli na pełnym kadrze 640; wcześniejszy pomiar zespołu na filmie 15 s (dokument `docs/jeden-czy-dwa-modele.md` z innej gałęzi, nie ma go w tej) pokazał światła w 137 klatkach zamiast 53 |
+| `LIGHTBAR_MODE=wycinki` jako opcja | belka dalekiego auta ma kilka pikseli na pełnym kadrze 640; wcześniejszy pomiar zespołu na filmie 15 s (dokument `docs/jeden-czy-dwa-modele.md` z innej gałęzi, nie ma go w tej) pokazał światła w 137 klatkach zamiast 53. Pomiar na 24 filmach (NPU): wycinki usuwają alarmy w filmach `1` i `2`, z Legion n640 dodają 72 klatki alarmu w `5s` po zgaszeniu belki (wobec 18), więc zostaje opcją |
 | `requirements.txt`: dopisane `imageio-ffmpeg`, `psutil`, `pandas` | importy w `intel_pipeline.py`, `siren_audio.py` i `app.py`; świeża instalacja przez `start-app.sh` kończyła się błędem importu |
 | README przepisany | poprzedni opisywał model YOLO26n 512 px, którego silnik OpenVINO już nie używa |
 | Backend DL Streamer bez zmian | zostaje na YOLO26n 512 px, 4 klasy |

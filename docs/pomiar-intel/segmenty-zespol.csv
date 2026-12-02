@@ -1,0 +1,25 @@
+film,typ,start_s,koniec_s,opis
+1,negatyw,0,99999,radiowoz stoi przy drodze ze zgaszonymi swiatlami (kontrola drogowa)
+2,negatyw,0,99999,brak sluzb w kadrze
+3s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+4s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+6s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+7s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+8s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+9s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+10s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+11s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+12s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+13s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+14s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+15s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+16s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+17s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+19s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+20s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+21s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+23s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+24s,sluzby,0,99999,pojazd sluzb od poczatku filmu
+5s,sluzby,0,4.0,radiowoz z wlaczonymi swiatlami do ok. klatki 125
+5s,negatyw,4.7,99999,ten sam radiowoz stoi ze zgaszonymi swiatlami
+najszybsza_w_historii,sluzby,8.0,99999,karetka w kadrze od ok. klatki 240 (daleko); wczesniej nieoznaczone
