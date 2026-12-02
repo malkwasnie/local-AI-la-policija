@@ -436,6 +436,77 @@ def test_metadata_modelu(tmp_path):
         assert read_metadata(real)["names"][4] == "zwykly" and read_metadata(real)["imgsz"] == [640, 640]
 
 
+EVDET_NAMES = ["police force", "emergency medical services", "car", "motorcycle", "fire department",
+               "bus", "rescue vehicle", "truck", "military vehicle"]
+
+
+def _meta_names(d, names, imgsz):
+    d.mkdir(parents=True)
+    lines = ["imgsz:", f"- {imgsz}", f"- {imgsz}", "names:"] + [f"  {i}: {n}" for i, n in enumerate(names)]
+    (d / "metadata.yaml").write_text("\n".join(lines) + "\n")
+    return d
+
+
+def test_model_pojazdow_9_klas_evdet_mapowanie(tmp_path):
+    from app.pipeline import check_model_metadata, model_imgsz
+
+    for sz in (640, 1024):
+        d = _meta_names(tmp_path / f"evdet-{sz}_openvino_model", EVDET_NAMES, sz)
+        meta = check_model_metadata(d, "vehicle")
+        assert meta["class_map"] == {0: 0, 1: 2, 2: 4, 3: 4, 4: 1, 5: 4, 6: 3, 7: 4, 8: 4}
+        assert model_imgsz(d) == sz
+    # Nasz model 5 klas: bez mapowania; 1024 dla belki nadal blad.
+    assert check_model_metadata(_meta(tmp_path / "p_openvino_model", 5), "vehicle")["class_map"] is None
+    with pytest.raises(ValueError, match="imgsz"):
+        check_model_metadata(_meta(tmp_path / "l_openvino_model", 2, imgsz=1024), "lightbar")
+    with pytest.raises(ValueError, match="imgsz"):
+        check_model_metadata(_meta_names(tmp_path / "e512_openvino_model", EVDET_NAMES, 512), "vehicle")
+    # 9 klas bez nazw sluzb: blad jak dotad; 9 klas w modelu belki: blad.
+    with pytest.raises(ValueError, match="oczekiwano 5"):
+        check_model_metadata(_meta(tmp_path / "z9_openvino_model", 9), "vehicle")
+    with pytest.raises(ValueError, match="oczekiwano 2"):
+        check_model_metadata(_meta_names(tmp_path / "lb9_openvino_model", EVDET_NAMES, 640), "lightbar")
+    assert model_imgsz(tmp_path / "x.pt") == 640
+
+
+def test_detektor_pojazdow_mapuje_klasy_i_imgsz():
+    import numpy as np
+    import torch
+
+    import app.pipeline as pl
+
+    class Boxes:
+        xyxy = torch.tensor([[0, 0, 10, 10], [20, 20, 40, 40], [50, 50, 60, 60]], dtype=torch.float32)
+        id = torch.tensor([1, 2, 3])
+        cls = torch.tensor([4.0, 6.0, 9.0])  # fire department, rescue vehicle, klasa spoza mapy
+        conf = torch.tensor([0.9, 0.8, 0.7])
+
+    class Res:
+        boxes = Boxes()
+
+    class Model:
+        names = dict(enumerate(EVDET_NAMES))
+        kw = {}
+
+        def track(self, frame, **kw):
+            Model.kw = kw
+            return [Res()]
+
+    det = pl.PojazdyDetector.__new__(pl.PojazdyDetector)
+    det.vmodel, det.vdev, det.vimgsz = Model(), "cpu", 1024
+    det.vmap = pl.check_names(det.vmodel, "evdet", "vehicle")
+    tracks, confs, lb, classes = det(np.zeros((64, 64, 3), np.uint8), 0)
+    assert Model.kw["imgsz"] == 1024
+    assert classes == {1: (1, pytest.approx(0.9)), 2: (3, pytest.approx(0.8))}
+    assert set(tracks) == {1, 2} and lb is None
+    # Model 5 klas: klasy bez zmian.
+    Model.names = {i: f"k{i}" for i in range(5)}
+    assert pl.check_names(Model(), "legion", "vehicle") is None
+    Model.names = dict(enumerate(EVDET_NAMES))
+    with pytest.raises(ValueError, match="oczekiwano 2"):
+        pl.check_names(Model(), "evdet", "lightbar")
+
+
 def test_brak_modelu_pojazdy_czytelny_blad(tmp_path, monkeypatch):
     from app.pipeline import find_model
 

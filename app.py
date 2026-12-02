@@ -43,6 +43,10 @@ VEHICLE_MODELS = {
     "YOLO26n 512, 4 klasy (silnik Kuby)": {"engine": "intel_pipeline", "tryb": "intel",
                                            "path": "models/yolo26n-512px-40ep_openvino_model"},
     "COCO yolo11n (dawny tryb)": {"engine": "pipeline", "tryb": "coco", "path": None},
+    "EVdet (internet, 640)": {"engine": "pipeline", "tryb": "pojazdy",
+                              "path": "models/evdet-640_openvino_model"},
+    "EVdet (internet, 1024)": {"engine": "pipeline", "tryb": "pojazdy",
+                               "path": "models/evdet-1024_openvino_model"},
 }
 LIGHTBAR_MODELS = {
     "Legion": "models/lightbar-legion-n640-20261201_openvino_model",
