@@ -7,6 +7,10 @@ Zmienne srodowiskowe sciezki OpenVINO (czytane przy tworzeniu detektora):
   PIPELINE_ZOOM  auto (domyslnie: zoom gdy wejscie pojazdow < 1024 px szer.) | 1 | 0.
   LIGHTBAR_MODE  kadr (domyslnie: lightbar na tym samym widoku co pojazdy) |
                  wycinki (lightbar na wycinkach wokol max. 3 pojazdow sluzb).
+Zmienne obu silnikow (czytane w process_video):
+  ROOF_ROI  luzny (domyslnie) | ostry | brak: alarm z gornych 25% ramki pojazdu, gdy model nie wykryl belki.
+  DRAW_UNCONFIRMED  0 (domyslnie: rysowane sa pojazdy z belka z modelu albo z alarmem) | 1 (wszystkie pojazdy sluzb).
+  DLS_MODE  --native | --docker | --sudo-docker: wymusza sposob uruchomienia DL Streamera (domyslnie wybor skryptu).
 Po process_video slownik LAST_RUN opisuje ostatni przebieg (modele, wejscia, czasy inferencji).
 """
 import json
@@ -177,7 +181,8 @@ def _detector(device, tmp, source, backend=None):
             raise FileNotFoundError(f"{l_xml.parent}: brak metadata.yaml, nie znam etykiet belki")
         vehicle_ids = {name: i for i, name in enumerate(VEHICLE_CLASS_NAMES)}
         path = tmp / "frames.jsonl"
-        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", source, v_xml,
+        dls_mode = _env_choice("DLS_MODE", "", ("", "--native", "--docker", "--sudo-docker"))
+        subprocess.run(["bash", ROOT / "start-dlstreamer.sh", *([dls_mode] if dls_mode else []), source, v_xml,
                         path, device, l_xml], check=True)
         _detector.dls_info = dict(
             backend="dlstreamer",
@@ -340,7 +345,7 @@ def _klt_step(frame, tracks, state):
     return gray
 
 
-def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
+def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5, roof_roi="luzny", draw_unconfirmed=False):
     gray = _klt_step(frame, tracks, klt_state)
     observed = boxes is not None
     boxes = boxes or []
@@ -367,12 +372,17 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         overlap, k = max(matches, default=(0, 0))
         if overlap < .15:
             k = max(tracks, default=0) + 1
-            tracks[k] = dict(history=deque(), until=-1, hits=0)
+            tracks[k] = dict(history=deque(), until=-1, hits=0, has_lightbar=False, was_confirmed=False,
+                             cls_votes={}, cls=cls)
         if overlap >= .25:
             box = np.rint(.65 * np.array(box) + .35 * np.array(predictions[k])).astype(int).tolist()
             cars[index] = (cls, score, box)
         track = tracks[k]
-        track.update(cls=cls, score=score, box=box, t=t, hits=track["hits"] + 1)
+        # Klasa toru z glosowania wazonego pewnoscia; obecna klasa ma premie 1,25, zeby etykieta nie skakala
+        votes = track["cls_votes"]
+        votes[cls] = votes.get(cls, 0.) + float(score)
+        voted = max(votes, key=lambda c: votes[c] * (1.25 if c == track["cls"] else 1.))
+        track.update(cls=voted, score=score, box=box, t=t, hits=track["hits"] + 1)
         track["klt_box"] = box
         track["points"] = _klt_features(gray, box)
         track["flow_valid"] = False
@@ -418,12 +428,18 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
         if lamp:
             _, (l, u, r, v) = lamp
             s["relative"] = [(l - a) / bw, (u - b) / bh, (r - a) / bw, (v - b) / bh]
+            s["has_lightbar"] = True
         elif "relative" not in s:
             # Jeśli dalekie auto nie ma jeszcze osobnego boxa lightbar, sprawdzamy górne 25% jego dachu
             s["relative"] = [0.20, 0.0, 0.80, 0.25]
 
+        # Zgadniety dach (brak belki z modelu): "ostry" wymaga silnego blysku do pierwszego alarmu, "brak" go pomija
+        guessed = not s["has_lightbar"]
+        strict = guessed and roof_roi == "ostry" and not s["was_confirmed"]
+        req_pulse, req_high = (max(min_pulse, 95), 175) if strict else (min_pulse, 80)
+
         lightbar = None
-        if "relative" in s:
+        if "relative" in s and not (guessed and roof_roi == "brak"):
             projected = np.array(s["relative"]) * [bw, bh, bw, bh] + [a, b, a, b]
             l, u, r, v = projected.round().clip(0, [w, h, w, h]).astype(int).tolist()
             if r > l and v > u:
@@ -456,7 +472,7 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
                     low, high = np.percentile(values, [15, 90])
                     pulse = high - low
                     strobe_energy = max(strobe_energy, float(pulse / 255))
-                    if pulse < min_pulse or high < 80:
+                    if pulse < req_pulse or high < req_high:
                         continue
                     stable = (values <= low + .3 * pulse) | (values >= high - .3 * pulse)
                     states = values[stable] > (low + high) / 2
@@ -468,11 +484,18 @@ def _annotate(frame, boxes, tracks, t, klt_state, hsv_sensitivity=.5):
 
         on = lightbar is not None and t <= s["until"]
         if on:
+            s["was_confirmed"] = True
             active.append(dict(confidence=score, box_2d=box, lightbar_box_2d=lightbar))
-        drawings.append((cls, box, lightbar, on, keys[i] not in used))
+        elif t > s["until"] + .8:
+            s["was_confirmed"] = False
+        drawings.append((s["cls"], box, lightbar, on,
+                         on or s["has_lightbar"] or s["was_confirmed"] or draw_unconfirmed))
 
-    # Rysujemy wszystkie wykryte pojazdy służb (czerwony = aktywny, zielony = wykryty/nie miga)
-    for cls, (a, b, c, d), lightbar, on, predicted in drawings:
+    # Rysujemy pojazdy sluzb z belka z modelu albo z alarmem (czerwony = aktywny, zielony = nie miga);
+    # sama klasa pojazdu bez belki nie wystarcza, chyba ze DRAW_UNCONFIRMED=1
+    for cls, (a, b, c, d), lightbar, on, show in drawings:
+        if not show:
+            continue
         if lightbar:
             l, u, r, v = lightbar
             cv2.rectangle(frame, (l, u), (r, v), (0, 255, 255), 2)
@@ -512,6 +535,8 @@ def process_video(
         raise ValueError("Obsługiwane urządzenia: AUTO, CPU, GPU, NPU")
     if not 0 <= hsv_sensitivity <= 1:
         raise ValueError("Czułość HSV musi być w zakresie od 0 do 1")
+    roof_roi = _env_choice("ROOF_ROI", "luzny", ("luzny", "ostry", "brak"))
+    draw_unconfirmed = _env_choice("DRAW_UNCONFIRMED", "0", ("0", "1")) == "1"
     start = time.monotonic()
     records, tracks, klt_state = [], {}, {}
     infer_ms, run_info = [], {}
@@ -555,7 +580,8 @@ def process_video(
                 else:
                     run_info = _detector.dls_info
                     boxes = det
-                records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity))
+                records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity,
+                                         roof_roi, draw_unconfirmed))
                 if measured is not None:
                     records[-1]["infer_ms"] = measured
                 second = int((len(records) - 1) / fps)
@@ -591,7 +617,7 @@ def process_video(
     average = len(records) / (time.monotonic() - start)
     global LAST_RUN
     LAST_RUN = dict(
-        run_info, detection_frames=len(infer_ms), frames=len(records), fps=average,
+        run_info, roof_roi=roof_roi, detection_frames=len(infer_ms), frames=len(records), fps=average,
         infer_ms_mean=float(np.mean(infer_ms)) if infer_ms else None,
         infer_ms_p95=float(np.percentile(infer_ms, 95)) if infer_ms else None)
     if progress_callback:

@@ -10,10 +10,10 @@ Plik `intel_pipeline.py`, funkcja `process_video`. Kroki dla każdej klatki:
 
 1. Dekodowanie klatki z MP4 (OpenCV). Klatki są kodowane do wynikowego MP4 przez FFmpeg z `imageio-ffmpeg` (libx264, preset `ultrafast`), dźwięk jest kopiowany z oryginału jako AAC.
 2. Detekcja pojazdów co 2. klatkę (klatki o parzystym numerze). Model pojazdów daje klasy `policja`, `straz_pozarna`, `pogotowie`; klasy `inne_sluzby` i `zwykly` są odrzucane. Wynik przechodzi przez NMS (IoU 0,55). Przy wejściu modelu węższym niż 1024 px (`PIPELINE_ZOOM=auto`) silnik robi drugie przejście na wycinku 10–90% szerokości i 15–80% wysokości kadru, z niższym progiem (`VEHICLE_CONF_ZOOM`). Wyniki obu przejść łączy NMS (IoU 0,50).
-3. Śledzenie KLT (Lucas–Kanade) między detekcjami. Dla każdego pojazdu silnik wybiera do 40 punktów charakterystycznych i przesuwa ramkę o medianę przesunięcia punktów. Nowa detekcja z IoU co najmniej 0,25 względem przewidzianej ramki jest uśredniana z przewidywaniem (0,65 detekcja, 0,35 przewidywanie). Ścieżka bez nowej detekcji żyje 0,35 s (rysowana tylko, gdy przepływ jest poprawny) i jest usuwana po 0,65 s. Ramki większe niż 60% kadru są pomijane.
-4. ROI belki. Model belki działa na tym samym widoku co pojazdy (`LIGHTBAR_MODE=kadr`, tylko gdy w widoku jest pojazd służb) albo na wycinkach maksymalnie 3 pojazdów (`wycinki`). Gdy model belki (`LIGHTBAR_MODEL`, klasy `swiatla_wlaczone`, `swiatla_wylaczone`) znajdzie belkę w górnych 65% ramki pojazdu, silnik zapamiętuje jej położenie względem ramki pojazdu. Bez detekcji belki ROI to górne 25% ramki pojazdu (od 20% do 80% szerokości).
+3. Śledzenie KLT (Lucas–Kanade) między detekcjami. Dla każdego pojazdu silnik wybiera do 40 punktów charakterystycznych i przesuwa ramkę o medianę przesunięcia punktów. Nowa detekcja z IoU co najmniej 0,25 względem przewidzianej ramki jest uśredniana z przewidywaniem (0,65 detekcja, 0,35 przewidywanie). Ścieżka bez nowej detekcji żyje 0,35 s (rysowana tylko, gdy przepływ jest poprawny) i jest usuwana po 0,65 s. Ramki większe niż 60% kadru są pomijane. Klasa ścieżki pochodzi z głosowania: każda detekcja dodaje swoją pewność do sumy swojej klasy, a obecna klasa ścieżki liczy się z mnożnikiem 1,25.
+4. ROI belki. Model belki działa na tym samym widoku co pojazdy (`LIGHTBAR_MODE=kadr`, tylko gdy w widoku jest pojazd służb) albo na wycinkach maksymalnie 3 pojazdów (`wycinki`). Gdy model belki (`LIGHTBAR_MODEL`, klasy `swiatla_wlaczone`, `swiatla_wylaczone`) znajdzie belkę w górnych 65% ramki pojazdu, silnik zapamiętuje jej położenie względem ramki pojazdu. Bez detekcji belki ROI to górne 25% ramki pojazdu (od 20% do 80% szerokości). `ROOF_ROI` ustala, czy takie zgadnięte ROI może dać alarm: `luzny` (domyślnie) na zwykłych progach, `ostry` dopiero przy amplitudzie co najmniej 95 i poziomie górnym co najmniej 175, `brak` nigdy.
 5. Analiza migania w HSV na ROI belki. ROI jest próbkowane do około 32x64 px. Piksele czerwone (odcień do 10 lub od 170) i niebieskie (95–135) o nasyceniu powyżej progu liczą się jako światło; biały odblask (nasycenie poniżej 85, jasność powyżej 235) jest wykluczany. Próg nasycenia wynosi `140 - 100 * czułość`. ROI dzieli się na lewą i prawą połowę, a poziom jasności to średnia z górnych 5% pikseli każdej połowy. Z historii 1,8 s silnik liczy amplitudę (percentyl 90 minus percentyl 15) i narastania sygnału. Próg amplitudy wynosi `55 - 40 * czułość`, a poziom górny musi być co najmniej 80. Okres między narastaniami musi mieścić się w 0,10–1,1 s.
-6. Decyzja. Pojazd jest aktywny, gdy w ostatnich 0,75 s od powtórzonego narastania wykryto miganie. `emergency_active` jest prawdą, gdy aktywny jest co najmniej jeden pojazd. Aktywny pojazd ma czerwoną ramkę, nieaktywny zieloną.
+6. Decyzja. Pojazd jest aktywny, gdy w ostatnich 0,75 s od powtórzonego narastania wykryto miganie. `emergency_active` jest prawdą, gdy aktywny jest co najmniej jeden pojazd. Aktywny pojazd ma czerwoną ramkę. Nieaktywny pojazd służb jest rysowany (zielona ramka) tylko wtedy, gdy model belki wykrył u niego belkę albo gdy jego alarm skończył się mniej niż 0,8 s temu. `DRAW_UNCONFIRMED=1` rysuje wszystkie wykryte pojazdy służb.
 7. Wyjście: MP4 z ramkami i napisem FPS oraz JSON (format niżej).
 
 Pomiar i pamięć podręczna:
@@ -37,7 +37,7 @@ Analiza syreny (`siren_audio.py`) działa osobno na ścieżce audio, raz na seku
 ./start-app.sh
 ```
 
-Skrypt tworzy `.venv`, instaluje `requirements.txt` i uruchamia Streamlit na `127.0.0.1` (konfiguracja motywu w `.streamlit/config.toml`). W interfejsie wybierz plik MP4 (wgranie albo ścieżka lokalna), urządzenie (`AUTO`, `NPU`, `GPU`, `CPU`) i kliknij **Analizuj film**. Film z ramkami i JSON można odtworzyć lub pobrać ze strony. Plik nie jest wysyłany do chmury.
+Skrypt tworzy `.venv`, instaluje `requirements.txt` i uruchamia Streamlit na `127.0.0.1` (konfiguracja motywu w `.streamlit/config.toml`). W interfejsie wybierz plik MP4 (wgranie albo ścieżka lokalna), urządzenie (`AUTO`, `NPU`, `GPU`, `CPU`), silnik potoku i kliknij **Uruchom analizę wideo**. W trakcie analizy strona pokazuje podgląd klatek, JSON bieżącej klatki, zmierzone obciążenie CPU, RAM, NPU i iGPU oraz wizualizację sygnalizacji świetlnej zależną od `emergency_active`. Po analizie: 5 metryk, wideo, inspektor klatek JSON (suwak albo auto-odtwarzanie), wykres alarmu i wykres energii pulsowania. Film z ramkami i JSON można odtworzyć lub pobrać ze strony. Plik nie jest wysyłany do chmury.
 
 Wymagania: Python 3.11 lub nowszy, `venv`, pakiety z `requirements.txt`. Skrypt wymaga też systemowego `ffmpeg` (sprawdza `command -v ffmpeg`, komunikat podaje `sudo apt install ffmpeg`), choć kod używa FFmpeg z `imageio-ffmpeg`.
 
@@ -50,6 +50,10 @@ APP_ADDRESS=0.0.0.0 APP_PORT=8530 ./start-app.sh
 Aplikacja jest wtedy pod `http://<adres IP komputera>:8530` i nie ma logowania: każdy w tej sieci może uruchomić analizę, wgrać film albo wskazać ścieżkę pliku MP4 na komputerze z aplikacją. Przycisk „Wybierz MP4 z komputera” otwiera okno na ekranie komputera z aplikacją, więc z innego komputera używaj pola ścieżki albo wgrania przez przeglądarkę. Sprawdzone 2026-12-02 z drugiego komputera w tej samej sieci (film `15s`, urządzenie `AUTO`, silnik OpenVINO): 260 z 269 klatek z alarmem, 18,0 kl./s, wynik 16 s po kliknięciu.
 
 ![Wynik analizy filmu 15s w aplikacji otwartej z innego komputera w sieci](docs/app-siec-wynik.jpg)
+
+Interfejs po połączeniu z gałęzią `wersja-z-rana-v2` (film `21s` w trakcie analizy, przeglądarka na innym komputerze w sieci, urządzenie `AUTO`):
+
+![Aplikacja w trakcie analizy filmu 21s: podgląd na żywo, JSON klatki i zmierzona telemetria](docs/app-polaczone-live.jpg)
 
 Wybór modelu zmienną środowiskową, przykład z eksportem 736x1280:
 
@@ -259,6 +263,92 @@ python scripts/pomiar_filmow.py --filmy /srv/filmy/filmy_flat --wyjscie /tmp/dls
   --urzadzenie NPU --etykieta dlstreamer-n640-NPU --bez-syreny
 ```
 
+## Połączenie z gałęzią `wersja-z-rana-v2`
+
+Gałąź `wersja-z-rana-v2` (Gosia, 2026-12-02, commity `a063a06`, `503fceb`, `9494422`) wychodzi z tego samego commitu `8828b83` co ta gałąź i zmienia `intel_pipeline.py`, `start-dlstreamer.sh` oraz `app.py`. `git merge` kończy się konfliktami w `intel_pipeline.py` (4 miejsca) i w `start-dlstreamer.sh`, więc elementy zostały przeniesione ręcznie, po pomiarze na 24 filmach zespołu (laptop Intel, NPU, 2026-12-02). Kryterium: element wchodzi, gdy nie zmniejsza liczby klatek z alarmem w segmentach `sluzby` i nie zwiększa jej w segmentach `negatyw`.
+
+### Pomiar silnika z `wersja-z-rana-v2`
+
+| Wariant | Klatki z alarmem w segmentach `sluzby` | Filmy z alarmem | Mediana opóźnienia alarmu (klatki) | Alarm w ciągu 15 klatek (0,5 s) | Klatki z alarmem w segmentach `negatyw` | Filmy `negatyw` z alarmem | FPS łącznie / najwolniejszy film | ms na klatkę z detekcją |
+|---|---|---|---|---|---|---|---|---|
+| `n640-zoom-NPU` | 3263 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 36.6 / 29.3 | 42.6 |
+| `dlstreamer-n640-NPU` | 2739 / 4312 | 21/21 | 16 | 10 | 0 / 1273 | 0/3 | 24.6 / 12.4 | - |
+| `rana-v2-openvino-NPU` | 2182 / 4312 | 21/21 | 30 | 3 | 98 / 1273 | 2/3 | 39.4 / 29.4 | - |
+| `rana-v2-dls-NPU` | 2455 / 4312 | 20/21 | 17 | 9 | 9 / 1273 | 1/3 | 24.2 / 11.4 | - |
+| `roof-ostry-NPU` | 3263 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 33.1 / 25.2 | 47.7 |
+| `roof-brak-NPU` | 3225 / 4312 | 21/21 | 17 | 9 | 37 / 1273 | 3/3 | 34.4 / 27.9 | 45.8 |
+
+![Klatki z alarmem i FPS: ta gałąź i wersja-z-rana-v2, 24 filmy na NPU](docs/wykres-warianty-wersja-z-rana.png)
+
+- `n640-zoom-NPU` i `dlstreamer-n640-NPU`: ta gałąź, ustawienia domyślne i tryb DL Streamer.
+- `rana-v2-openvino-NPU`: `intel_pipeline.py` z commitu `503fceb`, `INTEL_PIPELINE_BACKEND=openvino`.
+- `rana-v2-dls-NPU`: ten sam plik, `INTEL_PIPELINE_BACKEND=dlstreamer`, z jedną poprawką (pominięcie pustej linii w pliku JSON Lines). Bez niej przebieg kończy się wyjątkiem `JSONDecodeError: Expecting value: line 2 column 1` (sprawdzone na filmie `15s`). W `503fceb` tryb `auto` wybiera DL Streamer, gdy w systemie jest Docker albo `gvadetect`, więc na laptopie Intel ten wyjątek pojawia się bez ustawiania zmiennej.
+- `roof-ostry-NPU`, `roof-brak-NPU`: ta gałąź z `ROOF_ROI=ostry` i `ROOF_ROI=brak`.
+- FPS wariantów `roof-*` mierzony przy laptopie używanym równolegle przez inne osoby; do porównania służą kolumny alarmów.
+- Wyniki dla każdego filmu: `docs/pomiar-intel/zestawienie.md`. Największe straty `rana-v2-openvino-NPU` wobec ustawień domyślnych: `20s` (25 wobec 193 klatek), `23s` (13 wobec 95), `5s` (16 wobec 102), `8s` (101 wobec 194).
+
+W ścieżce DL Streamer z `503fceb` klasy są mapowane po `label_id`, a numery klas obu modeli się pokrywają (pojazdy: 0 `policja`, 1 `straz_pozarna`, 2 `pogotowie`, 3 `inne_sluzby`, 4 `zwykly`; belka: 0 `swiatla_wlaczone`, 1 `swiatla_wylaczone`). Detekcja belki `swiatla_wlaczone` trafia do silnika jako pojazd `policja`, `swiatla_wylaczone` jako `straz_pozarna`, a pojazd `inne_sluzby` jako belka. Kontrola na filmie `2` (bez służb): potok zwrócił 401 obiektów `zwykly`, 50 `pogotowie` i 8 `swiatla_wylaczone`, bez obiektów zagnieżdżonych. Ta gałąź mapuje klasy po nazwie etykiety.
+
+### Co przeniesiono, a co nie
+
+| Element (commit źródłowy) | Wynik pomiaru | Decyzja |
+|---|---|---|
+| Głosowanie klasy na ścieżce (`503fceb`) | zmiany etykiety klasy na ścieżkach: 128 → 12 na 24 filmach (wykres niżej); JSON bez zmian | przeniesione |
+| Rysowanie tylko pojazdów z belką z modelu albo z alarmem (`a063a06`) | znikają zielone ramki na obiektach bez belki (obrazy niżej); JSON bez zmian | przeniesione, `DRAW_UNCONFIRMED=1` przywraca poprzednie rysowanie |
+| Ostrzejsze progi dla zgadniętego ROI dachu (`a063a06`: poziom górny ≥ 175, amplituda ≥ 95) | `ROOF_ROI=ostry`: 3263 i 37 klatek, bez zmiany wobec ustawień domyślnych; `ROOF_ROI=brak`: 3225 i 37 (−38 klatek w `sluzby`) | przeniesione jako opcja, domyślnie `luzny` |
+| `DLS_MODE` (`503fceb`) | `DLS_MODE=--docker` na filmie `15s`: JSON identyczny z trybem bez zmiennej; błędna wartość kończy się `ValueError` | przeniesione |
+| Interfejs `app.py` (`9494422`): wizualizacja sygnalizacji świetlnej, 5 metryk, auto-odtwarzanie klatek z JSON, lista wykrytych urządzeń, teksty bez emoji | przebieg przez `streamlit.testing` na obu silnikach i analiza z przeglądarki na innym komputerze (tabela testów niżej) | przeniesione w całości; zachowane z tej gałęzi: lista „Silnik potoku” i panel ze zmierzoną telemetrią (w `9494422` panelu telemetrii nie ma) |
+| Detekcja z `a063a06`: strefa drogi 15–85% x 20–75% kadru zamiast zoomu 10–90% x 15–80%, progi 0,52 / 0,44 / 0,54, zoom tylko dla potwierdzonych dalekich ścieżek, belka na wycinku 640 px każdego pojazdu, okno historii 0,85 s, podtrzymanie alarmu 0,35 s | 2182 wobec 3263 klatek w `sluzby` (−33%), 98 wobec 37 w `negatyw`, mediana opóźnienia alarmu 30 wobec 17 klatek | nieprzeniesione; elementy były mierzone razem, jako cała wersja, nie pojedynczo |
+| Potok DL Streamer z `503fceb`: `inference-interval=2`, `gvatrack tracking-type=short-term-imageless`, belka na `inference-region=roi-list`, klasy po `label_id` | 2455 wobec 2739 klatek w `sluzby`, 9 wobec 0 w `negatyw`, alarm w 20 z 21 filmów (brak w `najszybsza_w_historii`), 24,2 wobec 24,6 kl./s | nieprzeniesione |
+| `auto` wybiera DL Streamer, gdy jest Docker (`503fceb`) | tryb DL Streamer daje mniej klatek z alarmem i nie pokazuje podglądu, dopóki potok nie przejdzie całego filmu | nieprzeniesione; silnik wybiera się listą w `app.py` |
+
+Rysowanie przed zmianą i po niej, ten sam JSON. Film `2` (bez służb w kadrze), klatka 175: model pojazdów dał klasy `pogotowie` i `straz_pozarna` drzewu i barierze przy drodze.
+
+![Film 2, klatka 175: przed zmianą dwie zielone ramki na obiektach bez belki, po zmianie brak ramek](docs/rysowanie-przed-po-film2.jpg)
+
+Film `21s`, klatka 28: karetka z alarmem zostaje, ramki `pogotowie (nie miga)` na wiacie przystanku i na samochodzie osobowym znikają.
+
+![Film 21s, klatka 28: przed zmianą trzy ramki, po zmianie tylko karetka z alarmem](docs/rysowanie-przed-po-film21s.jpg)
+
+![Zmiany etykiety klasy na ścieżkach, przed głosowaniem i po nim](docs/wykres-zmiany-klasy.png)
+
+### Skąd błędne ramki i alarmy
+
+Pomiar `scripts/diagnostyka_klas.py` na 24 filmach (NPU, ustawienia domyślne), dane w `docs/pomiar-intel/klasy-torow.csv`:
+
+| Wielkość | Wartość |
+|---|---|
+| Detekcje pojazdów służb (przed śledzeniem) | 2979: `policja` 1427, `pogotowie` 1407, `straz_pozarna` 145 |
+| Ścieżki z co najmniej 3 detekcjami | 97: `pogotowie` 47, `policja` 42, `straz_pozarna` 8 |
+| Film `2` (bez służb w kadrze) | 38 detekcji służb (`pogotowie` 33, `straz_pozarna` 5), 4 ścieżki, 6 klatek z alarmem |
+| Film `1` (radiowóz ze zgaszonymi światłami i ruch uliczny) | 56 detekcji służb (`policja` 40, `pogotowie` 14, `straz_pozarna` 2), 5 ścieżek, 13 klatek z alarmem |
+| Zmiany etykiety klasy na ścieżkach | 128 w 13 filmach przed głosowaniem, 12 w 8 filmach po |
+| Klatki z alarmem wg źródła ROI (wszystkie filmy) | 3366 ze ścieżką, która ma belkę z modelu; 2 tylko ze zgadniętego ROI dachu |
+
+Wnioski:
+
+1. Silnik zostawia tylko klasy `policja`, `straz_pozarna` i `pogotowie`; ramki `zwykly` i `inne_sluzby` są odrzucane. Każda narysowana ramka ma więc etykietę służb, a zwykły samochód albo obiekt przy drodze pojawia się na obrazie wtedy, gdy model pojazdów pomyli klasę. W diagnostyce klatek (model Legion n640, pełny kadr, co 10. klatka, segmenty `negatyw`, pewność ≥ 0,44) klasę służb dostało 10 z 39 ramek: `policja` 5, `pogotowie` 4, `straz_pozarna` 1.
+2. Przed zmianą każda taka ramka była rysowana na zielono z napisem „(nie miga)”. Po zmianie do narysowania potrzebna jest belka z modelu albo alarm.
+3. Alarm prawie zawsze idzie przez belkę wykrytą modelem (3366 z 3368 klatek), więc zaostrzanie progów dla zgadniętego dachu nie zmienia liczby klatek z alarmem w `negatyw` (37 przy `luzny`, `ostry` i `brak`).
+4. 37 klatek z alarmem w `negatyw` pochodzi z pojazdów, u których model belki znalazł belkę, a analiza HSV znalazła miganie w jej ROI. Silnik nie używa klasy belki (`swiatla_wlaczone` albo `swiatla_wylaczone`); wariant, który wymaga `swiatla_wlaczone`, nie był mierzony.
+
+### Testy po połączeniu
+
+Laptop Intel, NPU, 2026-12-02, kod z tego commitu.
+
+| Test | Wynik |
+|---|---|
+| 24 filmy, silnik OpenVINO, `scripts/pomiar_filmow.py --bez-syreny` | 24 pliki JSON identyczne bajt po bajcie z wynikiem sprzed połączenia (`n640-zoom-NPU`); 37,7 kl./s łącznie |
+| 24 filmy, tryb DL Streamer | 24 pliki JSON identyczne z wynikiem sprzed połączenia (`dlstreamer-n640-NPU`); 24,5 kl./s łącznie |
+| `scripts/sprawdz_json.py` na obu kompletach | 5903 rekordy w każdym, 0 odstępstw od formatu z zadania |
+| `app.py` przez `streamlit.testing`, film `15s`, NPU, z analizą syreny | OpenVINO: 260 z 269 klatek z alarmem, 28,0 kl./s; Intel DL Streamer: 257 z 269, 24,9 kl./s; bez wyjątków, wizualizacja sygnalizacji w obu przebiegach |
+| `app.py` z przeglądarki na innym komputerze w sieci, film `21s`, `AUTO`, OpenVINO | 278 z 306 klatek z alarmem, 18,0 kl./s (równolegle szedł test trybu DL Streamer); zrzut w sekcji „Uruchomienie” |
+| `DLS_MODE=--docker`, film `15s` | 257 klatek z alarmem, JSON identyczny z trybem bez zmiennej |
+
+Niesprawdzone po połączeniu: tryb DL Streamer i wgranie pliku z przeglądarki na innym komputerze, auto-odtwarzanie klatek i sygnał dźwiękowy w przeglądarce (kod z `9494422` bez zmian), `DLS_MODE=--native` i `--sudo-docker`.
+
+Odtworzenie wykresów: `python scripts/wykresy_polaczenia.py`.
+
 ## Modele w `models/`
 
 Dane z plików `metadata.yaml`. Wszystkie eksporty: format OpenVINO, kształt statyczny, `batch: 1`, bez NMS w grafie (`nms` puste, `end2end: false`). Precyzja wynika z pola `quantize` (16 = FP16, brak = FP32).
@@ -293,10 +383,13 @@ Kontrakt eksportu modelu dla silnika: OpenVINO, kształt statyczny, bez NMS w gr
 | `LIGHTBAR_CONF` | 0.20 | próg belki |
 | `PIPELINE_ZOOM` | `auto` | drugie przejście na wycinku 10–90% szerokości i 15–80% wysokości kadru; `auto` włącza je, gdy wejście modelu pojazdów jest węższe niż 1024 px; `1` / `0` wymusza |
 | `LIGHTBAR_MODE` | `kadr` | `kadr`: belka szukana na tym samym widoku co pojazdy; `wycinki`: belka szukana na wycinkach maksymalnie 3 pojazdów służb (ramka powiększona o 15%) |
+| `ROOF_ROI` | `luzny` | alarm z górnych 25% ramki pojazdu, gdy model nie wykrył belki: `luzny` (zwykłe progi), `ostry` (pierwszy alarm przy amplitudzie ≥ 95 i poziomie górnym ≥ 175), `brak` (bez alarmu z takiego ROI) |
+| `DRAW_UNCONFIRMED` | `0` | `1`: rysuj także pojazdy służb bez belki z modelu i bez alarmu (zachowanie sprzed połączenia z `wersja-z-rana-v2`); nie zmienia JSON |
 | `INTEL_PIPELINE_BACKEND` | `auto` | `dlstreamer`: detekcja w potoku Intel DL Streamer (te same modele i progi, bez zoomu i bez `LIGHTBAR_MODE=wycinki`); `openvino` i `auto`: silnik OpenVINO. W `app.py` zmienna ustawia tylko początkową pozycję listy „Silnik potoku”; wybór z listy trafia do `process_video` parametrem `backend` |
 | `APP_ADDRESS` | `127.0.0.1` | adres, na którym `start-app.sh` uruchamia Streamlit; `0.0.0.0` udostępnia aplikację w sieci lokalnej |
 | `APP_PORT` | `8501` (domyślny port Streamlit) | port aplikacji w `start-app.sh` |
 | `DLS_IMAGE` | `intel/dlstreamer:latest` | obraz Dockera dla `start-dlstreamer.sh`, gdy w systemie nie ma `gvadetect` |
+| `DLS_MODE` | puste | `--native`, `--docker` albo `--sudo-docker`: wymusza sposób uruchomienia DL Streamera w `start-dlstreamer.sh`; puste: skrypt wybiera sam |
 
 ## Wyniki
 
@@ -592,9 +685,12 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `models/pojazdy-1280px/` | wagi, eksport, wyniki walidacji i README modelu 1280 px |
 | `models/pojazdy-1280px-736x1280-fp16_openvino_model/`, `models/pojazdy-legion-n640-736x1280-fp16_openvino_model/` | eksporty prostokątne 736x1280 FP16 |
 | `.cache/openvino` | pamięć podręczna skompilowanych modeli (generowana) |
-| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru), `sprawdz_json.py` (kontrola formatu JSON z zadania) |
+| `scripts/` | `pomiar_filmow.py` (pomiar silnika na filmach), `diagnostyka_klatek.py` (diagnostyka modeli na klatkach), `zestawienie_wariantow.py` (tabele wariantów z wyników pomiaru), `sprawdz_json.py` (kontrola formatu JSON z zadania), `diagnostyka_klas.py` (klasy na ścieżkach i źródło alarmu), `wykresy_polaczenia.py` (wykresy do sekcji o połączeniu z `wersja-z-rana-v2`) |
 | `docs/dysk-sieciowy.md` | dostęp do wspólnego dysku z danymi |
 | `docs/app-siec-wynik.jpg` | zrzut aplikacji otwartej z innego komputera w sieci |
+| `docs/app-polaczone-live.jpg` | zrzut aplikacji po połączeniu z `wersja-z-rana-v2`, w trakcie analizy |
+| `docs/rysowanie-przed-po-film2.jpg`, `docs/rysowanie-przed-po-film21s.jpg` | ta sama klatka wynikowego MP4 przed zmianą rysowania i po niej |
+| `docs/wykres-warianty-wersja-z-rana.png`, `docs/wykres-zmiany-klasy.png` | wykresy z `scripts/wykresy_polaczenia.py` |
 | `docs/diagnostyka/` | `podsumowanie.md` (wyniki diagnostyki na klatkach) i 6 obrazów porównawczych |
 | `docs/pomiar-intel/` | pomiar na 24 filmach zespołu (NPU): `segmenty-zespol.csv`, `zestawienie.md`, podkatalogi wariantów z `wyniki.csv` i `alarmy.csv`, obrazy porównawcze i 4 arkusze stykowe filmów |
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
@@ -620,6 +716,8 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `LIGHTBAR_MODE=wycinki` | zmierzone, opcja: usuwa alarmy w filmach `1` i `2`, z Legion n640 dodaje 72 klatki alarmu w `5s` po zgaszeniu belki |
 | Tryb Intel DL Streamer (`INTEL_PIPELINE_BACKEND=dlstreamer`) | działa na NPU i CPU: 24 z 24 filmów, 2739 klatek z alarmem wobec 3263 w trybie domyślnym; GPU niezmierzone; uruchamiany w Dockerze, natywna instalacja DL Streamera niesprawdzona |
 | Kontrola formatu JSON z zadania (`scripts/sprawdz_json.py`) | gotowe, 0 odstępstw w 24 filmach |
+| Połączenie z `wersja-z-rana-v2`: głosowanie klasy, rysowanie pojazdów z belką, `ROOF_ROI`, `DLS_MODE`, interfejs `app.py` | gotowe; JSON na 24 filmach identyczny jak przed połączeniem, na obu silnikach |
+| Detekcja i potok DL Streamer z `wersja-z-rana-v2` | zmierzone, nieprzeniesione: mniej klatek z alarmem w `sluzby` (2182 i 2455 wobec 3263 i 2739) |
 | `app.py` na laptopie Intel, oba silniki na NPU (przebieg przez `streamlit.testing`, film `15s`, z analizą syreny) | działa bez wyjątków: OpenVINO 260 z 269 klatek z alarmem przy 26,2 kl./s, Intel DL Streamer 257 z 269 przy 23,8 kl./s; kliknięcia w przeglądarce sprawdzone tylko dla silnika OpenVINO (wiersz niżej) |
 | `app.py` otwarta z innego komputera w sieci (`APP_ADDRESS=0.0.0.0`) | działa: film `15s`, `AUTO`, OpenVINO, 260 z 269 klatek z alarmem, 18,0 kl./s; silnik DL Streamer i wgranie pliku przez przeglądarkę z innego komputera niesprawdzone |
 | Fine-tuning według procedury wyżej | niewykonane |
@@ -630,10 +728,10 @@ Znane ograniczenia:
 
 - Domyślny ROI dachu (górne 25% ramki pojazdu) sprawia, że `lightbar_box_2d` w JSON bywa oszacowaniem, a nie detekcją. Alarm nie wymaga wtedy detekcji belki.
 - Klasa belki `swiatla_wylaczone` jest traktowana jak `swiatla_wlaczone`.
-- Klasa pojazdu jest nadpisywana przy każdej detekcji, bez głosowania.
+- Nieaktywny pojazd służb bez belki wykrytej modelem nie jest rysowany; daleki pojazd pojawia się na obrazie dopiero z alarmem albo po wykryciu belki.
+- Wizualizacja sygnalizacji świetlnej w `app.py` pokazuje stan `emergency_active`; nie steruje żadnym urządzeniem.
 - FPS na ekranie zawiera kompilację modelu, analizę audio i kodowanie x264, więc nie jest czasem samej inferencji; czas inferencji podaje `infer_ms` i `LAST_RUN`.
-- Panel „Telemetria Hardware” w `app.py` mierzy NPU dla całego systemu (licznik `npu_busy_time_us` sterownika `intel_vpu`), a iGPU tylko dla procesu aplikacji (czas pracy silników GPU z `/proc/self/fdinfo`, sterownik i915). W trybie DL Streamer inferencja idzie w kontenerze, więc iGPU pokaże 0%. Poza Linuksem albo bez tych liczników panel pokazuje „brak pomiaru”.
-- Tytuł w `app.py` mówi o modelach 640 px, niezależnie od wybranego modelu.
+- Panel „Telemetria sprzętu (pomiar)” w `app.py` mierzy NPU dla całego systemu (licznik `npu_busy_time_us` sterownika `intel_vpu`), a iGPU tylko dla procesu aplikacji (czas pracy silników GPU z `/proc/self/fdinfo`, sterownik i915). W trybie DL Streamer inferencja idzie w kontenerze, więc iGPU pokaże 0%. Poza Linuksem albo bez tych liczników panel pokazuje „brak pomiaru”.
 - Klasy `inne_sluzby` i `zwykly` są odrzucane przy detekcji; pojazd z inną służbą nie wywoła alarmu.
 - Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 13 klatek w filmie `1`, 18 klatek w `5s` po zgaszeniu belki.
 - Daleka karetka w `najszybsza_w_historii`: alarm około 5 s po wjeździe w kadr, w każdym wariancie.
@@ -661,6 +759,10 @@ Znane ograniczenia:
 | Wybór silnika (OpenVINO albo Intel DL Streamer) w panelu bocznym `app.py`, przekazywany do `process_video` nowym parametrem `backend` | tryb DL Streamer da się pokazać z interfejsu bez restartu aplikacji. Parametr zamiast zmiennej środowiskowej, bo zmienna jest wspólna dla całego procesu: przy dwóch osobach korzystających z aplikacji wybór jednej zmieniał silnik drugiej |
 | `start-dlstreamer.sh`: urządzenie `AUTO` zamieniane na NPU (gdy jest w systemie) albo CPU | `gvadetect` z `device=AUTO` liczył w kontenerze na CPU, a `AUTO` jest domyślną pozycją w `app.py` |
 | `start-app.sh`: adres i port ze zmiennych `APP_ADDRESS` i `APP_PORT` | uruchomienie aplikacji dla innych komputerów w sieci bez edycji skryptu; domyślnie nadal `127.0.0.1` |
+| Klasa ścieżki z głosowania ważonego pewnością zamiast klasy z ostatniej detekcji (z `wersja-z-rana-v2`) | etykieta na obrazie zmieniała się 128 razy na 24 filmach; po zmianie 12 razy |
+| Nieaktywny pojazd służb rysowany tylko z belką z modelu albo do 0,8 s po alarmie (z `wersja-z-rana-v2`), `DRAW_UNCONFIRMED=1` przywraca rysowanie wszystkich | model pojazdów daje klasę służb także zwykłym samochodom i obiektom przy drodze (film `2`: 38 detekcji służb bez pojazdu służb w kadrze) |
+| `ROOF_ROI` (`luzny`, `ostry`, `brak`) i `DLS_MODE` | opcje z `wersja-z-rana-v2`; pomiar nie pokazał zysku z `ostry` ani `brak`, więc domyślne zachowanie się nie zmieniło |
+| `app.py` z `wersja-z-rana-v2` (commit `9494422`) z dodaną listą „Silnik potoku” i zmierzoną telemetrią | jeden interfejs dla zespołu; wybór silnika jest potrzebny do pokazania trybu DL Streamer, a telemetria w poprzedniej wersji interfejsu była stałymi liczbami |
 
 ## Dane
 
