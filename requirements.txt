@@ -5,3 +5,4 @@ streamlit>=1.40
 imageio-ffmpeg
 psutil
 pandas
+matplotlib

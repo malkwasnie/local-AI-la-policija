@@ -1,4 +1,4 @@
-"""Lokalny silnik MP4. INTEL_PIPELINE_BACKEND=dlstreamer wymusza DL Streamer.
+"""Lokalny silnik MP4. INTEL_PIPELINE_BACKEND=dlstreamer wymusza DL Streamer; auto i openvino to silnik OpenVINO.
 
 Zmienne srodowiskowe sciezki OpenVINO (czytane przy tworzeniu detektora):
   VEHICLE_MODEL, LIGHTBAR_MODEL  katalog z jednym *.xml albo sciezka do .xml (wzgledna od ROOT);
@@ -21,8 +21,8 @@ Po process_video slownik LAST_RUN opisuje ostatni przebieg (modele, wejscia, cza
 import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import warnings
@@ -172,11 +172,6 @@ def _decode(out, thresh, is_vehicle, mapping, offset, off_index=None):
 
 
 def _detector(device, tmp, source, backend=None):
-    def available(args):
-        return shutil.which(args[0]) and subprocess.run(
-            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        ).returncode == 0
-
     backend = backend or os.getenv("INTEL_PIPELINE_BACKEND", "auto")
     if backend not in {"auto", "dlstreamer", "openvino"}:
         raise ValueError("Nieznany INTEL_PIPELINE_BACKEND")
@@ -594,6 +589,10 @@ def process_video(
         ok, frame = cap.read()
         if not ok or not fps > 0:
             raise ValueError(f"Nie można odczytać filmu {source}")
+        if not 1 <= fps <= 240:
+            # Kontener z blednym FPS (np. 1000 albo 90000) rozjechalby okna czasowe sledzenia i migania.
+            print(f"FPS z pliku {fps:g} poza zakresem 1-240, przyjmuje 30", file=sys.stderr)
+            fps = 30.0
         h, w = frame.shape[:2]
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         audio_flags = siren_seconds(source) if detect_siren else []

@@ -1,6 +1,6 @@
-# Model YOLO26n — 512px / 40 epok
+# Model YOLO26n, 512 px, 40 epok
 
-Drugi wytrenowany model detekcji pojazdów uprzywilejowanych (hackathon BCM 2026).
+Model detekcji pojazdów uprzywilejowanych z hackathonu BCM 2026. Pliki: `yolo26n-512px-40ep.pt`, `yolo26n-512px-40ep_openvino_model/`. Wykresy w `plots/` pochodzą z tego treningu. Silnik `intel_pipeline.py` go nie używa; modele silnika (YOLO11n, 5 klas pojazdów i 2 klasy belki) opisuje sekcja „Modele w `models/`” w głównym `README.md`.
 
 ## Klasy
 
@@ -33,26 +33,26 @@ Drugi wytrenowany model detekcji pojazdów uprzywilejowanych (hackathon BCM 2026
 - Rozmiar obrazu: 512×512
 - Epoki: 40
 - Batch: 16
-- Wagi startowe: `startowe.pt` (czteroklasowe)
+- Wagi startowe: czteroklasowe (plik startowy nie jest w repo)
 - Nadzór częściowy (pełne / pojazdy / lampy ABL)
 
 ## Porównanie z modelem 320px / 20 epok
 
 | Metryka | 320px / 20ep | 512px / 40ep | Zmiana |
 |---------|--------------|--------------|--------|
-| mAP50 | 0.869 | 0.886 | **+0.017** |
-| mAP50-95 | 0.661 | 0.668 | **+0.008** |
-| Precyzja | 0.878 | 0.900 | **+0.021** |
-| Recall | 0.850 | 0.860 | **+0.010** |
+| mAP50 | 0.869 | 0.886 | +0.017 |
+| mAP50-95 | 0.661 | 0.668 | +0.008 |
+| Precyzja | 0.878 | 0.900 | +0.021 |
+| Recall | 0.850 | 0.860 | +0.010 |
 
 | Klasa | 320px mAP50 | 512px mAP50 | 320px mAP50-95 | 512px mAP50-95 |
 |-------|-------------|-------------|----------------|----------------|
 | policja | 0.954 | 0.954 | 0.825 | 0.833 |
 | straz_pozarna | 0.970 | 0.965 | 0.761 | 0.757 |
 | pogotowie | 0.955 | 0.957 | 0.842 | 0.845 |
-| lightbar | 0.596 | **0.668** | 0.215 | **0.238** |
+| lightbar | 0.596 | 0.668 | 0.215 | 0.238 |
 
-Największa poprawa dotyczy klasy **lightbar** (mAP50 +0.072), dzięki wyższej rozdzielczości — drobne aktywne lampy są lepiej widoczne przy 512px.
+Największa poprawa dotyczy klasy `lightbar` (mAP50 +0.072).
 
 ## Wykresy
 

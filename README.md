@@ -39,7 +39,7 @@ Analiza syreny (`siren_audio.py`) działa osobno na ścieżce audio, raz na seku
 
 Skrypt tworzy `.venv`, instaluje `requirements.txt` i uruchamia Streamlit na `127.0.0.1` (konfiguracja motywu w `.streamlit/config.toml`). W interfejsie wybierz plik MP4 (wgranie albo ścieżka lokalna), urządzenie (`AUTO`, `NPU`, `GPU`, `CPU`), silnik potoku i kliknij **Uruchom analizę wideo**. W trakcie analizy strona pokazuje podgląd klatek, JSON bieżącej klatki, zmierzone obciążenie CPU, RAM, NPU i iGPU oraz wizualizację sygnalizacji świetlnej zależną od `emergency_active`. Po analizie: 5 metryk, wideo, inspektor klatek JSON (suwak albo auto-odtwarzanie), wykres alarmu i wykres energii pulsowania. Film z ramkami i JSON można odtworzyć lub pobrać ze strony. Plik nie jest wysyłany do chmury.
 
-Wymagania: Python 3.11 lub nowszy, `venv`, pakiety z `requirements.txt`. Skrypt wymaga też systemowego `ffmpeg` (sprawdza `command -v ffmpeg`, komunikat podaje `sudo apt install ffmpeg`), choć kod używa FFmpeg z `imageio-ffmpeg`.
+Wymagania: Python 3.11 lub nowszy, `venv`, pakiety z `requirements.txt`. Systemowy `ffmpeg` nie jest potrzebny: kod używa binarki z pakietu `imageio-ffmpeg`.
 
 Dostęp z innych komputerów w sieci lokalnej (domyślnie aplikacja słucha tylko na `127.0.0.1`):
 
@@ -183,7 +183,7 @@ KPI z zadania (rozdział 4), 24 filmy zespołu, NPU, ustawienia domyślne. Jury 
 Kontrola formatu przed oddaniem wyniku:
 
 ```bash
-python scripts/sprawdz_json.py output_metadata.json
+python scripts/sprawdz_json.py <wynik>.json
 ```
 
 Argumentem jest plik JSON albo katalog z plikami `*.json`. Skrypt wypisuje liczbę klatek, pojazdów i odstępstw; kod wyjścia 1 oznacza co najmniej jedno odstępstwo.
@@ -452,6 +452,8 @@ Po zmianie `LIGHTBAR_STATE`:
 | 24 filmy, tryb DL Streamer, bez zmiennej | 3035 klatek z alarmem w `sluzby`, 13 w `negatyw`; 26,1 kl./s łącznie |
 | `scripts/sprawdz_json.py` na obu kompletach | 5903 rekordy w każdym, 0 odstępstw; 3563 i 3195 pojazdów, każdy z `lightbar_box_2d` |
 | `app.py` przez `streamlit.testing`, film `15s`, NPU, z analizą syreny | OpenVINO: 265 z 269 klatek z alarmem, 28,9 kl./s; Intel DL Streamer: 266 z 269, 26,5 kl./s; bez wyjątków |
+| Po poprawkach z przeglądu kodu (podgląd 960 px, kontrola FPS, usunięta martwa funkcja): 24 filmy, silnik OpenVINO | 24 pliki JSON identyczne z wynikiem sprzed poprawek |
+| Po tych samych poprawkach: `app.py` przez `streamlit.testing`, film `15s`, NPU | OpenVINO: 265 z 269 klatek z alarmem, 30,8 kl./s; Intel DL Streamer: 266 z 269, 26,4 kl./s; bez wyjątków |
 
 Niesprawdzone po zmianie `LIGHTBAR_STATE`: aplikacja w przeglądarce (sprawdzona tylko odpowiedź HTTP 200 po restarcie na porcie 8530), urządzenia iGPU i CPU.
 
@@ -808,6 +810,7 @@ Kryterium oceny: mAP na zdjęciach jest tylko bramką „nie gorzej”. Decyduje
 | `dane/` | zdjęcia i filmy (poza git, `.gitignore`) |
 | `.streamlit/config.toml` | motyw interfejsu (reszta katalogu jest w `.gitignore`) |
 | `.venv/` | środowisko tworzone przez `start-app.sh` (poza git) |
+| `ei-dzwiek_syren-classifier-tensorflow-lite-float32-model.3.lite` | klasyfikator syren w formacie TensorFlow Lite z gałęzi `main` (commit `233af71`); potok go nie używa |
 
 ## Stan etapów
 
@@ -851,6 +854,11 @@ Znane ograniczenia:
 - JSON zawiera w `vehicles` tylko pojazdy z aktywnym alarmem (`intel_pipeline.py`, `vehicles=active`). Tak wymaga zadanie (lista pusta, gdy `emergency_active` jest fałszem), więc wykryty pojazd służb bez migania nie trafia do JSON.
 - Etykiety filmów zespołu są na poziomie segmentów, nie klatek.
 - Katalog `venv/` i pliki `output_annotated.mp4`, `output_metadata.json` zostały usunięte z gałęzi, ale są w historii git, więc klon repo nie jest przez to mniejszy.
+- `start-dlstreamer.sh` uruchomiony ręcznie bez argumentów wskazuje domyślnie na film `/srv/filmy/filmy_flat/3s.mp4` i katalog `model-demo_openvino_model/`, którego nie ma w repo; silnik zawsze podaje film i modele argumentami.
+- Tryb DL Streamer kończy analizę wyjątkiem, gdy liczba klatek z GStreamera różni się od liczby z OpenCV; na filmach zespołu to nie wystąpiło, filmy ze zmiennym FPS niesprawdzone.
+- Tryb DL Streamer pokazuje pierwszą klatkę dopiero po detekcji całego filmu: około 2,3 s i połowa długości filmu 30 kl./s (film `15s`: 6,6 s, `5s`: 10,6 s).
+- Filmy inne niż 1280x720 przy 30 kl./s nie były mierzone (1080p, 1440p, 4K, 60 kl./s).
+- `app.py`: przycisk „Zatrzymaj odtwarzanie” nie wyłącza trybu auto-odtwarzania; wynikowy MP4 jest wczytywany w całości do pamięci przy każdym odświeżeniu strony; zmiana ustawień w trakcie analizy przerywa ją; metryka „Detekcje Lightbar” jest zawsze równa liczbie klatek z alarmem.
 - `start-app.sh` sprawdza tylko import `cv2`, `openvino`, `streamlit`; brak `imageio_ffmpeg`, `psutil` albo `pandas` nie uruchomi doinstalowania zależności.
 
 ## Odstępstwa od `test-jakub-pipeline-v2`
@@ -865,7 +873,7 @@ Znane ograniczenia:
 | Kontrola kolejności klas z `metadata.yaml` | inna kolejność dałaby błędne klasy bez komunikatu |
 | Eksporty prostokątne 736x1280 FP16 (1280 px wagi douczone i Legion 736x1280) | 44% wejścia kwadratu 1280x1280 to szare pasy dla wideo 16:9 |
 | `LIGHTBAR_MODE=wycinki` jako opcja | belka dalekiego auta ma kilka pikseli na pełnym kadrze 640; wcześniejszy pomiar zespołu na filmie 15 s (dokument `docs/jeden-czy-dwa-modele.md` z innej gałęzi, nie ma go w tej) pokazał światła w 137 klatkach zamiast 53. Pomiar na 24 filmach (NPU): wycinki usuwają alarmy w filmach `1` i `2`, z Legion n640 dodają 72 klatki alarmu w `5s` po zgaszeniu belki (wobec 18), więc zostaje opcją |
-| `requirements.txt`: dopisane `imageio-ffmpeg`, `psutil`, `pandas` | importy w `intel_pipeline.py`, `siren_audio.py` i `app.py`; świeża instalacja przez `start-app.sh` kończyła się błędem importu |
+| `requirements.txt`: dopisane `imageio-ffmpeg`, `psutil`, `pandas`, `matplotlib` | importy w `intel_pipeline.py`, `siren_audio.py`, `app.py` i `scripts/wykresy_polaczenia.py`; świeża instalacja przez `start-app.sh` kończyła się błędem importu |
 | README przepisany | poprzedni opisywał model YOLO26n 512 px, którego silnik OpenVINO już nie używa |
 | Panel „Telemetria Hardware” w `app.py`: pomiar NPU i iGPU zamiast stałych 78% i 64% | wartości były wpisane w kodzie i nie zależały od pracy sprzętu. Sprawdzone na laptopie Intel (film `11s`, 3 s próbki): spoczynek NPU 0% / iGPU 0%; inferencja na NPU 41% / 0%; na iGPU 0% / 25%; na CPU 0% / 0% |
 | Backend DL Streamer przepisany na modele z `VEHICLE_MODEL` i `LIGHTBAR_MODEL` (dwa `gvadetect`, klasy po nazwie etykiety, progi w Pythonie, próg `gvadetect` 0,25 → 0,1) | poprzednia wersja kończyła się wyjątkiem `JSONDecodeError` na pustej ostatniej linii pliku JSON Lines, a jej model YOLO26n 512 px dał 0 detekcji w 269 klatkach filmu `15s`. Tryb domyślny bez zmian: JSON dla `15s` i `7s` na NPU identyczny przed zmianą i po niej (`cmp`) |
@@ -877,6 +885,8 @@ Znane ograniczenia:
 | `ROOF_ROI` (`luzny`, `ostry`, `brak`) i `DLS_MODE` | opcje z `wersja-z-rana-v2`; pomiar nie pokazał zysku z `ostry` ani `brak`, więc domyślne zachowanie się nie zmieniło |
 | `LIGHTBAR_STATE`, domyślnie `nigdy`: alarm także z klasy `swiatla_wlaczone`, bez alarmu dla pojazdu z samą klasą `swiatla_wylaczone` | w filmie `5s` radiowóz z włączonymi światłami miał miganie w HSV tylko w klatkach 20–71 i 131–136, a białe auto obok dostawało alarm w klatkach 18–138; pomiar: 3294 i 10 klatek wobec 3263 i 37, mediana opóźnienia alarmu 14 wobec 17 klatek. `LIGHTBAR_STATE=ignoruj` przywraca poprzednie zachowanie |
 | Z gałęzi usunięte `venv/` (8023 pliki, 620 MB, środowisko z Windows), `output_annotated.mp4` (51 MB) i `output_metadata.json`; dopisane do `.gitignore` | pliki generowane; środowisko tworzy `start-app.sh` w `.venv/`, a wynik zapisuje każde uruchomienie potoku |
+| `start-app.sh` bez sprawdzania systemowego `ffmpeg`; `.streamlit/config.toml` z `maxUploadSize = 4000` | kod używa wyłącznie binarki z `imageio-ffmpeg`, a skrypt kończył się błędem na maszynie bez `ffmpeg`; domyślny limit wgrywania Streamlit to 200 MB |
+| Podgląd na żywo w `app.py` zmniejszany do 960 px szerokości; FPS z pliku poza zakresem 1–240 zastępowany przez 30 (z komunikatem na stderr) | pełna klatka 1440p albo 4K wysyłana do przeglądarki co 3. klatkę spowalnia potok; błędny FPS w kontenerze psuje okna czasowe śledzenia i migania. Obie zmiany nie zmieniają JSON dla filmów zespołu |
 | `app.py` z `wersja-z-rana-v2` (commit `9494422`) z dodaną listą „Silnik potoku” i zmierzoną telemetrią | jeden interfejs dla zespołu; wybór silnika jest potrzebny do pokazania trybu DL Streamer, a telemetria w poprzedniej wersji interfejsu była stałymi liczbami |
 
 ## Dane

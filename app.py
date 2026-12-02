@@ -376,7 +376,9 @@ if video_path:
     st.info(f"Wybrany plik: `{uploaded_file.name if uploaded_file is not None else os.path.basename(video_path)}` | Urządzenie: **{device}** | Silnik: **{engine}**")
 
     if st.button("Uruchom analizę wideo", type="primary", use_container_width=True):
-        progress_bar = st.progress(0.0, text="Inicjalizacja modelu OpenVINO...")
+        progress_bar = st.progress(0.0, text=(
+            "Detekcja w Intel DL Streamer na całym filmie, podgląd ruszy po jej zakończeniu..."
+            if engine == "Intel DL Streamer" else "Inicjalizacja modelu OpenVINO..."))
         status_box = st.info("Przetwarzanie strumienia wideo...")
 
         live_col_vid, live_col_json = st.columns([3, 2])
@@ -392,6 +394,10 @@ if video_path:
         telemetry = {"probe": accelerator_sample()}
 
         def on_live_frame(frame_bgr, frame_meta, cur_fps, idx, total):
+            # Podglad do 960 px szerokosci: pelna klatka 1440p/4K co 3. klatke spowalnia caly potok.
+            scale = 960 / frame_bgr.shape[1]
+            if scale < 1:
+                frame_bgr = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             live_video_box.image(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
             sample = accelerator_sample()
             if sample[0] - telemetry["probe"][0] >= 1.0:
