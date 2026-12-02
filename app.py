@@ -312,7 +312,7 @@ with st.sidebar:
              f"Domyślnie: {default_dev} (zależnie od urządzeń widzianych przez OpenVINO).",
     )
     # number_input zamiast suwaka: wartosc suwaka jest rysowana kolorem akcentu (3,4:1 na tle panelu)
-    v_conf = st.number_input("Próg pewności pojazdów", 0.05, 0.95, 0.25, 0.05, format="%.2f",
+    v_conf = st.number_input("Próg pewności pojazdów", 0.05, 0.95, 0.20, 0.05, format="%.2f",
                        disabled=kuba, help="Wyłączone: silnik Kuby ma próg wpisany na stałe."
                        if kuba else None)
     l_conf = st.number_input("Próg belki", 0.05, 0.95, 0.25, 0.05, format="%.2f",

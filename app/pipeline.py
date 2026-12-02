@@ -46,6 +46,7 @@ from app.decision import (  # noqa: F401  (stare nazwy eksportowane dla testow i
     iou,
     match_detections,
     match_lost_tracks,
+    project_box,
     service_gate,
     suppress_overlaps,
     touches_edge,
@@ -61,7 +62,9 @@ VEHICLE_CLASSES = [2, 3, 5, 7]
 # Wycinek do detektora belki: ramka tracku powiekszona o 15% (po 7,5% z kazdej strony).
 LIGHTBAR_CROP_EXPAND = _env_f("LIGHTBAR_CROP_EXPAND", 0.15)
 MODES = ("pojazdy", "coco")
-VEHICLE_CONF = _env_f("VEHICLE_CONF", 0.25)
+VEHICLE_CONF = _env_f("VEHICLE_CONF", 0.2)
+# Wlasny yaml ByteTracka (track_buffer 60, new_track_thresh 0.3); TRACKER_YAML nadpisuje.
+TRACKER_YAML = os.environ.get("TRACKER_YAML", str(Path(__file__).with_name("bytetrack_miniony.yaml")))
 IMGSZ = int(_env_f("IMGSZ", 640))
 # Detektor lightbara: co ile klatek i prog pewnosci.
 LIGHTBAR_EVERY = int(_env_f("LIGHTBAR_EVERY", 2))
@@ -422,7 +425,7 @@ class CocoDetector:
 
     def __call__(self, frame, n: int) -> FrameDets:
         res = self.vmodel.track(
-            frame, persist=True, tracker="bytetrack.yaml", classes=VEHICLE_CLASSES,
+            frame, persist=True, tracker=TRACKER_YAML, classes=VEHICLE_CLASSES,
             conf=self.vconf, imgsz=IMGSZ, device=self.vdev, verbose=False,
         )[0]
         tracks: dict[int, list[float]] = {}
@@ -486,7 +489,7 @@ class PojazdyDetector:
         self.fallback_calls = 0  # wywolania detektora zapasowego
 
     def track(self, frame):
-        return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=self.vconf,
+        return self.vmodel.track(frame, persist=True, tracker=TRACKER_YAML, conf=self.vconf,
                                  imgsz=self.vimgsz, device=self.vdev, verbose=False)[0]
 
     def predict_lightbar(self, crop):
@@ -559,14 +562,12 @@ LIGHTBAR_DRAW_AGE = int(_env_f("LIGHTBAR_DRAW_AGE", LIGHTBAR_TTL))
 
 
 def current_lightbars(lb_mem: dict, tracks: dict, n: int) -> list[tuple[list[int], int, float]]:
-    """Swieze wykrycia belki (obie klasy) przesuniete razem z pojazdem; tylko do rysowania."""
+    """Swieze wykrycia belki (obie klasy) przeniesione na ramke pojazdu; tylko do rysowania."""
     out = []
     for tid, (mbox, cls, conf, seen, vbox_then) in lb_mem.items():
         if tid not in tracks or n - seen > LIGHTBAR_DRAW_AGE:
             continue
-        box = tracks[tid]
-        dx, dy = box[0] - vbox_then[0], box[1] - vbox_then[1]
-        out.append((_ibox([mbox[0] + dx, mbox[1] + dy, mbox[2] + dx, mbox[3] + dy]), cls, conf))
+        out.append((_ibox(project_box(mbox, vbox_then, tracks[tid])), cls, conf))
     return out
 
 
