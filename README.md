@@ -439,3 +439,101 @@ rozstrzygnąć, czy belka świeci:
 Znane ograniczenia: `pojazdy-legion` rozpoznaje klasę `zwykly` słabo (mAP50 0,26), więc
 część zwykłych aut ze światłami stop dostaje typ służby i przechodzi bramkę; lampy w grillu lub zderzaku (poniżej górnych 40% ramki) nie są
 brane pod uwagę; światła stop małych aut obok radiowozu dają pojedyncze fałszywe alarmy.
+
+## Interfejs (Streamlit)
+
+Plik `app.py`. Wybór nagrania MP4 (upload do 200 MB albo ścieżka lokalna), analiza
+lokalna, odtwarzacz wyniku, metryki, wykresy po klatkach, podgląd JSON jednej klatki,
+pobieranie MP4 i JSON.
+
+```bash
+uv sync
+uv run streamlit run app.py
+```
+
+Silnik wybiera model pojazdów z panelu bocznego (zmienna `POJAZDY_SILNIK` nie jest już czytana):
+
+| Model pojazdów | Silnik | Tryb | Katalog modelu |
+|---|---|---|---|
+| Szymon 4070 (nowy), domyślny | `pipeline` | `pojazdy` | `models/pojazdy-szymon-n640-20261201_openvino_model` |
+| Legion | `pipeline` | `pojazdy` | `models/pojazdy-legion-n640-20261201_openvino_model` |
+| YOLO26n 512, 4 klasy (silnik Kuby) | `intel_pipeline` | n/d | `models/yolo26n-512px-40ep_openvino_model` |
+| COCO yolo11n (dawny tryb) | `pipeline` | `coco` | brak |
+
+Model belki: Legion (domyślny, `models/lightbar-legion-n640-20261201_openvino_model`),
+Szymon 4070 (nowy, `models/lightbar-szymon-n640-20261201_openvino_model`) albo Brak (`"brak"`).
+Domyślny model pojazdów to stała `DOMYSLNY_MODEL_POJAZDOW` na górze `app.py`.
+Opcje bez katalogu na dysku mają w liście dopisek „(brak pliku)”, a uruchomienie jest zablokowane
+z komunikatem. Przy silniku Kuby selectbox belki, oba progi i przełącznik alarmu są wyłączone
+(belka z tego samego modelu, progi w kodzie silnika); w trybie COCO wyłączony jest model belki.
+
+Pozostałe ustawienia: urządzenie AUTO/CPU/GPU/NPU (domyślnie NPU tylko gdy
+`openvino.Core().available_devices` go zawiera, inaczej CPU; sprawdzane raz), próg pewności
+pojazdów (0,30), próg belki (0,25), krok 0,05, przełącznik „Alarm z detekcji belki (bez
+potwierdzenia migania)” (domyślnie włączony).
+
+Źródło nagrania: „Film testowy” (domyślne; pliki `*.mp4` z katalogu `POJAZDY_FILMY_DIR`,
+domyślnie `/srv/filmy/filmy_flat`, sortowanie naturalne, miniatura pierwszej klatki; gdy katalogu
+nie ma, UI pokazuje komunikat), „Wgraj plik”, „Ścieżka lokalna”.
+
+Wywołanie `pipeline`: `process_video(src, mp4, json, device, callback, vehicle_model=...,
+lightbar_model=..., vehicle_conf=..., lightbar_conf=..., tryb=..., alarm_z_belki=...)`.
+Gdy `inspect.signature` pokazuje, że silnik tych argumentów nie ma, UI ustawia na czas wywołania
+(pod `threading.Lock`) zmienne `VEHICLE_MODEL`, `LIGHTBAR_MODEL`, `POJAZDY_TRYB`, `VEHICLE_CONF`,
+`LIGHTBAR_CONF`, `POJAZDY_ALARM_Z_BELKI` (1/0) i pokazuje ostrzeżenie, że progi mogą nie zadziałać.
+`intel_pipeline` dostaje tylko 5 argumentów kontraktu:
+`process_video(wejscie, wyjscie_mp4, wyjscie_json, urzadzenie, callback)`.
+Klucze rekordu inne niż `emergency_active` i `vehicles` czyta przez `.get()`:
+`strobe_energy` (wykres energii błysków) i `backend` (podpis pod alarmem). Gdy ich nie ma,
+UI ich nie pokazuje. Plik JSON dla jury ma tylko `emergency_active` i `vehicles`.
+
+Zapamiętanie ustawień przebiegu:
+
+- pobierane pliki nazywają się `<film>__<model-pojazdow>__<model-belki>__<urzadzenie>__p<prog>`
+  (`.mp4`, `.json`), np. `15s__legion__legion__cpu__p030.mp4`;
+- `przebieg.json` zawiera modele ze ścieżkami, progi, przełącznik alarmu z belki, urządzenie, silnik,
+  tryb, FPS, liczbę klatek, klatek z alarmem i z belką, pierwszą klatkę alarmu i datę;
+- tabela „Porównanie przebiegów” (sesja Streamlit) dostaje wiersz po każdym przebiegu; przycisk
+  „Wyczyść porównanie” ją zeruje.
+
+![Wybór modeli i porównanie przebiegów, 1440 px](docs/ui/wybor-modeli-1440.png)
+
+Zrzut: `15s.mp4`, Legion/Legion, CPU, progi pojazdów 0,3 i 0,5. Silnik na tej gałęzi nie przyjmuje
+jeszcze argumentów modeli i progów, więc oba przebiegi dały 254 z 269 klatek z alarmem (progi nie
+zadziałały), FPS 4,25 i 5,82.
+
+Co pokazuje po analizie:
+
+- komunikat alarmu tekstem: liczba klatek z alarmem i czas pierwszego (z FPS pliku wynikowego),
+- 5 metryk: średni FPS potoku, czas na klatkę (1000/FPS), klatki z alarmem, klatki z ramką belki,
+  maksymalna pewność detekcji,
+- wideo z ramkami i suwak klatki z JSON tej klatki (wynik trzymany w `st.session_state`,
+  suwak nie czyta MP4 ponownie),
+- wykres alarmu po klatkach i wykres pewności (oraz energii błysków, jeśli silnik ją zwraca),
+- w panelu bocznym: obciążenie CPU/RAM z `psutil` z chwili odświeżenia strony (ustawienia modeli, progów i urządzenia opisane wyżej).
+
+Sygnał dźwiękowy jest domyślnie wyłączony. Po włączeniu gra raz, po zakończeniu analizy
+z alarmem, nie przy ruchu suwakiem. Pliki robocze leżą w katalogu tymczasowym, usuwanym
+zaraz po odczytaniu wyników; wideo i JSON zostają w pamięci sesji.
+
+Motyw w `.streamlit/config.toml`, bez własnego CSS. Kontrast (WCAG, obliczony z luminancji):
+
+| Para | Stosunek |
+|---|---|
+| tekst `#E8EDF3` na tle `#0F141C` | 15,7:1 |
+| tekst na tle drugorzędnym `#1A222E` | 13,6:1 |
+| biały tekst na akcencie `#1C74D4` (przycisk) | 4,67:1 |
+| akcent `#1C74D4` na tle `#0F141C` | 3,96:1 |
+| czerwień alarmu `#FF6B6B` na `#0F141C` | 6,65:1 |
+
+Odstępstwo: akcent jako kolor tekstu na ciemnym tle (wartość suwaka) ma 3,96:1, poniżej 4,5:1.
+Jaśniejszy akcent dawałby biały tekst na przycisku poniżej 4,5:1; oba progi naraz są
+przy tym tle nieosiągalne.
+
+![Stan pusty, 1440 px](docs/ui/pusty-1440.png)
+
+![Wynik analizy 15s.mp4, 1440 px](docs/ui/wynik-1440.png)
+
+![Wynik analizy 15s.mp4, 390 px](docs/ui/wynik-390.png)
+
+Zrzuty: silnik `intel_pipeline`, OpenVINO CPU, MacBook Air M1. Na GPU i NPU interfejs nie był sprawdzany.

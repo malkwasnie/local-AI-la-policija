@@ -1,7 +1,11 @@
 [theme]
-base="dark"
-primaryColor="#00C7FD"
-backgroundColor="#0B0F19"
-secondaryBackgroundColor="#131A2A"
-textColor="#F0F4F8"
-font="sans serif"
+base = "dark"
+primaryColor = "#1C74D4"
+backgroundColor = "#0F141C"
+secondaryBackgroundColor = "#1A222E"
+textColor = "#E8EDF3"
+font = "sans serif"
+headingFontSizes = ["1.75rem", "1.5rem", "1.25rem"]
+
+[server]
+maxUploadSize = 200
