@@ -103,6 +103,18 @@ DEFAULT_MODELS = {
 EXPECTED_CLASSES = {"vehicle": 5, "service": 5, "lightbar": 2, "coco": 80, "fallback": 4}
 EXPECTED_IMGSZ = 640
 IMGSZ_BY_KIND = {"fallback": 512}  # wyjatki od EXPECTED_IMGSZ
+# Model pojazdow moze miec wejscie 640 albo 1024 (EVdet z internetu jest uczony na 1024).
+VEHICLE_IMGSZ = (640, 1024)
+# Model pojazdow z innym zestawem klas (np. EVdet, 9 klas): nazwa klasy modelu -> nasza klasa
+# (0 policja, 1 straz_pozarna, 2 pogotowie, 3 inne_sluzby, 4 zwykly). Dopasowanie po fragmencie
+# nazwy (bez wielkosci liter), pierwsza pasujaca pozycja wygrywa; klasy bez dopasowania sa pomijane.
+VEHICLE_NAME_MAP = (
+    (("policja", "police"), 0),
+    (("straz", "fire"), 1),
+    (("pogotowie", "ambulance", "medical"), 2),
+    (("inne_sluzby", "rescue"), 3),
+    (("zwykly", "car", "motorcycle", "bus", "truck", "van", "military"), 4),
+)
 DEVICES = ("AUTO", "CPU", "GPU", "NPU")
 
 
@@ -181,11 +193,38 @@ def read_metadata(f: Path) -> dict:
     return meta
 
 
-def check_model_metadata(path: str | Path, kind: str) -> dict | None:
-    """Sprawdza metadata.yaml modelu OpenVINO: liczba klas (`names`) i `imgsz` 640.
+def vehicle_class_map(names: dict[int, str]) -> dict[int, int]:
+    """{klasa modelu: nasza klasa 0..4} wg VEHICLE_NAME_MAP; klasy bez dopasowania pominiete."""
+    out = {}
+    for i, name in names.items():
+        low = str(name).lower()
+        for keys, ours in VEHICLE_NAME_MAP:
+            if any(k in low for k in keys):
+                out[int(i)] = ours
+                break
+    return out
 
-    Dla .pt/.onnx bez metadata.yaml nic nie robi (klasy sa sprawdzane po wczytaniu, check_names).
-    Zwraca wczytane metadane albo None. Niezgodnosc: ValueError z nazwa pliku i oczekiwaniami.
+
+def class_map(names: dict[int, str] | None, kind: str) -> dict[int, int] | None:
+    """Mapowanie klas modelu na nasza konwencje albo None (klasy modelu juz sa nasze).
+
+    Liczba klas rowna EXPECTED_CLASSES[kind]: None. Model pojazdow (vehicle) z inna liczba klas:
+    mapowanie po nazwach, jesli trafia co najmniej jedna klase sluzby (0..3). Inaczej None i
+    sprawdzenie liczby klas zglasza blad.
+    """
+    if names is None or len(names) == EXPECTED_CLASSES[kind] or kind != "vehicle":
+        return None
+    m = vehicle_class_map(dict(names))
+    return m if any(v < 4 for v in m.values()) else None
+
+
+def check_model_metadata(path: str | Path, kind: str) -> dict | None:
+    """Sprawdza metadata.yaml modelu OpenVINO: liczba klas (`names`) i `imgsz`.
+
+    imgsz: 640 (model pojazdow: 640 albo 1024, IMGSZ_BY_KIND dla wyjatkow). Model pojazdow z innym
+    zestawem klas jest przyjmowany, gdy nazwy klas daja sie zmapowac (class_map); mapowanie
+    trafia do meta["class_map"]. Dla .pt/.onnx bez metadata.yaml nic nie robi (klasy sa sprawdzane
+    po wczytaniu, check_names). Zwraca wczytane metadane albo None. Niezgodnosc: ValueError.
     """
     f = _metadata_file(path)
     if f is None or not f.exists():
@@ -195,22 +234,39 @@ def check_model_metadata(path: str | Path, kind: str) -> dict | None:
     meta = read_metadata(f)
     names = meta.get("names") or {}
     want = EXPECTED_CLASSES[kind]
-    if len(names) != want:
+    meta["class_map"] = class_map(names, kind)
+    if len(names) != want and meta["class_map"] is None:
         raise ValueError(f"{f}: model {kind} ma {len(names)} klas ({list(names.values())[:6]}), "
                          f"oczekiwano {want}. Zly model w {DEFAULT_MODELS[kind][0]}?")
     imgsz = meta.get("imgsz")
     sizes = imgsz if isinstance(imgsz, list) else [imgsz]
-    want_sz = IMGSZ_BY_KIND.get(kind, EXPECTED_IMGSZ)
-    if any(int(v) != want_sz for v in sizes if v is not None) or imgsz is None:
-        raise ValueError(f"{f}: imgsz={imgsz}, oczekiwano {want_sz}x{want_sz}.")
+    allowed = VEHICLE_IMGSZ if kind == "vehicle" else (IMGSZ_BY_KIND.get(kind, EXPECTED_IMGSZ),)
+    if imgsz is None or any(int(v) not in allowed or int(v) != int(sizes[0]) for v in sizes if v is not None):
+        want_sz = " albo ".join(f"{v}x{v}" for v in allowed)
+        raise ValueError(f"{f}: imgsz={imgsz}, oczekiwano {want_sz}.")
     return meta
 
 
-def check_names(model, path: str, kind: str) -> None:
-    """Liczba klas wczytanego modelu (dotyczy tez .pt/.onnx bez metadata.yaml)."""
+def check_names(model, path: str, kind: str) -> dict[int, int] | None:
+    """Liczba klas wczytanego modelu (dotyczy tez .pt/.onnx bez metadata.yaml).
+
+    Zwraca mapowanie klas (class_map) dla modelu pojazdow z innym zestawem klas, inaczej None.
+    """
     names = getattr(model, "names", None)
-    if names is not None and len(names) != EXPECTED_CLASSES[kind]:
+    cmap = class_map(names, kind)
+    if names is not None and len(names) != EXPECTED_CLASSES[kind] and cmap is None:
         raise ValueError(f"{path}: model {kind} ma {len(names)} klas, oczekiwano {EXPECTED_CLASSES[kind]}.")
+    return cmap
+
+
+def model_imgsz(path: str | Path) -> int:
+    """Rozmiar wejscia z metadata.yaml modelu OpenVINO; bez metadata.yaml IMGSZ."""
+    f = _metadata_file(path)
+    if f is None or not f.exists():
+        return IMGSZ
+    sz = read_metadata(f).get("imgsz")
+    sz = sz[0] if isinstance(sz, list) and sz else sz
+    return int(sz) if sz else IMGSZ
 
 
 def is_openvino_path(path: str) -> bool:
@@ -398,6 +454,7 @@ class PojazdyDetector:
     """Tryb pojazdy: `pojazdy-legion` (0 policja, 1 straz, 2 pogotowie, 3 inne_sluzby, 4 zwykly) + ByteTrack.
 
     `det(frame, n)` zwraca tracki wszystkich 5 klas i {track_id: (klasa, pewnosc)} jako glosy typu;
+    model z innym zestawem klas (EVdet, 9 klas) jest mapowany na te 5 klas po nazwach (vmap);
     lightbar nie jest liczony tutaj, tylko w `lightbar_crops`, ktore Decider wola dla trackow
     z typem sluzby (po glosowaniu).
     """
@@ -408,6 +465,8 @@ class PojazdyDetector:
     fallback_calls = 0
     vconf = VEHICLE_CONF
     lconf = LIGHTBAR_CONF
+    vmap: dict[int, int] | None = None  # klasy modelu pojazdow -> nasze 0..4 (None: juz nasze)
+    vimgsz = IMGSZ  # wejscie modelu pojazdow (z metadata.yaml)
 
     def __init__(self, vehicle_model: str, lightbar: str | None, device: str, openvino: bool,
                  fallback: str | None = None, vehicle_conf: float | None = None,
@@ -417,6 +476,8 @@ class PojazdyDetector:
         self.lconf = LIGHTBAR_CONF if lightbar_conf is None else lightbar_conf
         self.vpath, self.lpath, self.fpath = vehicle_model, lightbar, fallback
         self.vmodel, self.vdev = load_model(vehicle_model, device, openvino, "vehicle")
+        self.vmap = check_names(self.vmodel, vehicle_model, "vehicle")
+        self.vimgsz = model_imgsz(vehicle_model)
         self.lmodel, self.ldev = load_model(lightbar, device, openvino, "lightbar") if lightbar else (None, None)
         self.fmodel, self.fdev = load_model(fallback, device, openvino, "fallback") if fallback else (None, None)
         self.device = self.vdev
@@ -426,7 +487,7 @@ class PojazdyDetector:
 
     def track(self, frame):
         return self.vmodel.track(frame, persist=True, tracker="bytetrack.yaml", conf=self.vconf,
-                                 imgsz=IMGSZ, device=self.vdev, verbose=False)[0]
+                                 imgsz=self.vimgsz, device=self.vdev, verbose=False)[0]
 
     def predict_lightbar(self, crop):
         h, w = crop.shape[:2]
@@ -453,9 +514,14 @@ class PojazdyDetector:
         if res.boxes is not None and res.boxes.id is not None:
             for b, tid, k, c in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.id.int().cpu().tolist(),
                                     res.boxes.cls.cpu().tolist(), res.boxes.conf.cpu().tolist()):
+                k = int(k)
+                if self.vmap is not None:
+                    if k not in self.vmap:
+                        continue  # klasa modelu spoza naszej konwencji
+                    k = self.vmap[k]
                 tracks[tid] = b.tolist()
                 confs[tid] = c
-                classes[tid] = (int(k), float(c))
+                classes[tid] = (k, float(c))
         return tracks, confs, None, classes
 
     def lightbar_crops(self, frame, n: int, boxes: dict[int, list[float]]):
@@ -910,7 +976,7 @@ def main(argv=None):
     p.add_argument("--lightbar", default=None,
                    help="model detektora belki (.onnx/.pt/katalog OpenVINO); domyslnie LIGHTBAR_MODEL albo models/")
     p.add_argument("--vehicle-model", default=None,
-                   help="detektor sledzacy: tryb pojazdy VEHICLE_MODEL (5 klas), tryb coco COCO_MODEL "
+                   help="detektor sledzacy: tryb pojazdy VEHICLE_MODEL (5 klas albo mapowane po nazwach), tryb coco COCO_MODEL "
                         "(yolo11n); domyslnie z models/ albo ../modele-lightbar/")
     p.add_argument("--service-model", default=None,
                    help="tryb coco: detektor typu sluzby na calej klatce (domyslnie SERVICE_MODEL albo models/)")
