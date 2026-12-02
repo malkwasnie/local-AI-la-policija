@@ -1,0 +1,10 @@
+wideo,wariant,urzadzenie,klatki,dekodowanie_ms_klatka,przetwarzanie_ms_srednia,przetwarzanie_ms_p50,przetwarzanie_ms_p95,fps,lightbar_wywolan_na_klatke,klatki_ze_sluzbami,klatki_ze_swiatlami_wlaczonymi,ramek_na_klatke
+15s.mp4,jeden,CPU,259,3.09,115.3,89.2,244.9,8.4,0.0,250,256,5.68
+15s.mp4,dwa-pelne,CPU,259,1.35,186.3,160.0,369.3,5.3,1.0,259,68,1.43
+15s.mp4,dwa-wycinki,CPU,259,0.81,169.3,152.9,280.8,5.9,1.19,259,8,1.2
+6s.mp4,jeden,CPU,269,0.62,58.3,49.0,104.6,17.0,0.0,246,184,1.7
+6s.mp4,dwa-pelne,CPU,269,4.36,508.5,354.3,1279.7,1.9,1.0,143,7,0.8
+6s.mp4,dwa-wycinki,CPU,269,8.17,681.0,512.3,1568.2,1.5,0.7,143,1,0.77
+1.mp4,jeden,CPU,300,10.87,259.6,207.9,614.2,3.7,0.0,294,128,1.7
+1.mp4,dwa-pelne,CPU,300,12.24,607.6,432.1,1525.3,1.6,1.0,58,0,0.36
+1.mp4,dwa-wycinki,CPU,300,11.12,385.1,302.7,1023.8,2.5,0.21,58,0,0.34

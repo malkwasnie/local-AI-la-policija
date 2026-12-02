@@ -1,0 +1,16 @@
+wideo,wariant,urzadzenie,klatki,dekodowanie_ms_klatka,przetwarzanie_ms_srednia,przetwarzanie_ms_p50,przetwarzanie_ms_p95,fps,lightbar_wywolan_na_klatke,klatki_ze_sluzbami,klatki_ze_swiatlami_wlaczonymi,ramek_na_klatke
+15s.mp4,jeden,GPU,259,0.81,9.1,9.0,10.0,100.3,0.0,259,257,5.66
+15s.mp4,dwa-pelne,GPU,259,1.01,23.8,23.7,25.8,40.2,1.0,259,52,1.34
+15s.mp4,dwa-wycinki,GPU,259,0.88,24.8,23.2,34.3,38.9,1.15,259,135,1.67
+6s.mp4,jeden,GPU,269,0.95,9.5,9.5,10.6,95.4,0.0,269,175,2.33
+6s.mp4,dwa-pelne,GPU,269,0.98,23.0,23.0,24.0,41.7,1.0,216,26,1.56
+6s.mp4,dwa-wycinki,GPU,269,0.94,25.2,23.8,37.0,38.2,1.12,216,13,1.49
+1.mp4,jeden,GPU,300,1.52,9.4,9.3,10.6,91.4,0.0,300,56,1.59
+1.mp4,dwa-pelne,GPU,300,1.54,24.0,23.8,26.2,39.1,1.0,63,0,0.37
+1.mp4,dwa-wycinki,GPU,300,1.51,14.8,12.4,24.6,61.2,0.22,63,0,0.37
+15s.mp4,dwa-pelne,GPU:NPU,259,0.87,22.3,21.9,25.4,43.2,1.0,259,53,1.34
+15s.mp4,dwa-wycinki,GPU:NPU,259,0.87,38.5,37.5,45.6,25.4,1.15,259,134,1.67
+6s.mp4,dwa-pelne,GPU:NPU,269,0.93,22.2,21.7,25.3,43.2,1.0,216,26,1.56
+6s.mp4,dwa-wycinki,GPU:NPU,269,0.92,33.6,37.3,43.7,29.0,1.12,216,13,1.49
+1.mp4,dwa-pelne,GPU:NPU,300,1.45,23.5,22.4,32.8,40.0,1.0,63,0,0.37
+1.mp4,dwa-wycinki,GPU:NPU,300,1.56,18.0,12.8,38.7,51.0,0.22,63,0,0.36
