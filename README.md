@@ -395,7 +395,7 @@ $PY scripts/zestawienie_wariantow.py wyniki --segmenty segmenty-zespol.csv --fil
 
 Jedno przejście po 24 filmach trwa na NPU około 2,5 minuty.
 
-Ustawienia domyślne na NPU i iGPU (24 filmy, 5903 klatki). Pomiar iGPU szedł, gdy inna osoba z zespołu przetwarzała na laptopie wideo (obciążenie systemu około 6), więc FPS iGPU jest niemiarodajny i stanowi dolne oszacowanie. Pełnego pomiaru na CPU laptopa nie ma: został przerwany, żeby zwolnić laptop. Suma klatek z alarmem obejmuje wszystkie filmy, także `18s` i segmenty `negatyw`, i pokazuje, czy wynik zależy od urządzenia.
+Ustawienia domyślne na NPU i iGPU (24 filmy, 5903 klatki). Pomiar iGPU szedł, gdy inna osoba z zespołu przetwarzała na laptopie wideo (obciążenie systemu około 6), więc FPS iGPU jest niemiarodajny (dolne oszacowanie). Pełnego pomiaru na CPU laptopa nie ma: został przerwany, żeby zwolnić laptop. Suma klatek z alarmem obejmuje wszystkie filmy, także `18s` i segmenty `negatyw`, i pokazuje, czy wynik zależy od urządzenia.
 
 | Wariant | Urządzenie | FPS łącznie | FPS najwolniejszego filmu | Średnio ms na klatkę z detekcją | Największe p95 ms | Klatki z alarmem (wszystkie filmy) |
 |---|---|---|---|---|---|---|
