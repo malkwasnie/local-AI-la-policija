@@ -494,7 +494,7 @@ z komunikatem. Przy silniku Kuby selectbox belki, oba progi i przełącznik alar
 
 Pozostałe ustawienia: urządzenie AUTO/CPU/GPU/NPU (domyślnie NPU tylko gdy
 `openvino.Core().available_devices` go zawiera, inaczej CPU; sprawdzane raz), próg pewności
-pojazdów (0,30), próg belki (0,25), krok 0,05, przełącznik „Alarm z detekcji belki (bez
+pojazdów (0,25), próg belki (0,25), krok 0,05, przełącznik „Alarm z detekcji belki (bez
 potwierdzenia migania)” (domyślnie włączony).
 
 Źródło nagrania: „Film testowy” (domyślne; pliki `*.mp4` z katalogu `POJAZDY_FILMY_DIR`,
