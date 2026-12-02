@@ -288,3 +288,41 @@ def test_lightbar_box_obejmuje_cala_belke():
     x1, y1, x2, y2 = res.lightbar_box
     assert 105 <= x1 <= 125 and 435 <= x2 <= 455
     assert 95 <= y1 <= 108 and 108 <= y2 <= 122
+
+
+def _blip_frames(lamp, on_frames, n=14):
+    """Klatki 32x80; ramka (0, 0, 32, 80) daje obszar 32x32 bez skalowania (pas = 5-6 kolumn)."""
+    out = []
+    for i in range(n):
+        f = np.full((80, 32, 3), 30, np.uint8)
+        if i in on_frames:
+            x1, y1, x2, y2 = lamp
+            f[y1:y2, x1:x2] = RED
+        out.append(f)
+    return out
+
+
+def _run_blip(frames):
+    det = FlashDetector(fps=FPS)
+    res = None
+    for i, f in enumerate(frames):
+        res = det.update(1, f, [0, 0, 32, 80], i / FPS)
+    return res
+
+
+def test_blysk_kilku_pikseli_w_pasie_nie_miga(monkeypatch):
+    # 1.mp4: bialo-czerwona barierka wykryta jako pojazd; 2 czerwone piksele weszly w skrajny pas
+    # na 3 klatki (drganie ramki) = 2 przejscia i amplituda 0,01 pasa -> ocena 0,59 przez cale okno.
+    import app.flash as flash_mod
+
+    frames = _blip_frames((1, 20, 2, 23), on_frames={5, 6, 7})  # 3 piksele w pasie 0
+    monkeypatch.setattr(flash_mod, "STRIP_MIN_PX", 0.0)
+    assert _run_blip(frames).flashing  # bez progu pikseli pasa: falszywe miganie
+    monkeypatch.undo()
+    assert not _run_blip(frames).flashing  # domyslny prog
+
+
+def test_mala_lampa_w_pasie_nadal_miga():
+    # Lampa 3x3 = 9 pikseli (ponizej progu calego obszaru 0,01 * 1024), miga co 3 klatki.
+    frames = _blip_frames((1, 2, 4, 5), on_frames={i for i in range(30) if (i // 3) % 2 == 0}, n=30)
+    assert _run_blip(frames).flashing

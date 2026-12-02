@@ -78,6 +78,11 @@ COLORS = ("red", "blue", "white")
 # belka w duzym obszarze ma za mala amplitude. 1 = tylko caly obszar.
 FLASH_STRIPS = max(1, int(_env_f("FLASH_STRIPS", 6)))
 FLASH_HALVES = FLASH_STRIPS > 1  # dawny przelacznik polowek L/R (alias, raport w run_info)
+# Minimalna amplituda pasa w pikselach obszaru po przeskalowaniu (ROI_H x roi_w). Pas ma 1/FLASH_STRIPS
+# powierzchni, wiec sam ulamek MIN_AMPLITUDE przepuszczalby blysk 2 pikseli (np. krawedz
+# bialo-czerwonej barierki wchodzaca w obszar przy drganiu ramki, 1.mp4). Najslabszy pas, ktory
+# dal pierwszy alarm na filmach ze sluzbami: ok. 6-7 px (najszybsza; przy 7 px alarm 5,1 -> 9,9 s).
+STRIP_MIN_PX = _env_f("FLASH_STRIP_MIN_PX", 4.0)
 
 
 def color_masks(roi_bgr: np.ndarray) -> dict[str, np.ndarray]:
@@ -309,6 +314,9 @@ class FlashDetector:
         amp = p90 - p10
         rel = np.divide(amp, p90, out=np.zeros_like(amp), where=p90 > 0)
         cand = (amp >= MIN_AMPLITUDE) & (rel >= MIN_REL_AMPLITUDE)
+        if S.shape[2] > 1:
+            strip_px = ROI_H * np.diff(_strip_edges(tr.roi_w, S.shape[2] - 1))
+            cand[:, 1:] &= amp[:, 1:] * strip_px >= STRIP_MIN_PX
         for ci, c in enumerate(COLORS):
             ks = np.nonzero(cand[ci])[0]
             if ks.size == 0:

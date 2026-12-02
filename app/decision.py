@@ -573,6 +573,9 @@ class Decider:
                 and service_gate(votes, tid, lb_recent, self.strict)
             is_active = hyst.update(tid, n, flashing)
             st = hyst.states[tid]
+            if DEBUG and (flashing or is_active):
+                print(f"dbgA f={n} t={tid} s={score:.2f} flashing={flashing} active={is_active} "
+                      f"lb_alarm={lb_alarm} pred={tid in predicted} supp={tid in suppressed}", file=sys.stderr)
             st.last_box = _ibox(box)
             if lb_box is not None:
                 st.last_lightbar = _ibox(lb_box)
