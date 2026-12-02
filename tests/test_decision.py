@@ -102,7 +102,7 @@ def test_strict_sluzba_belka_tylko_z_detekcji():
 
     first = None
     recs = []
-    for i in range(60):
+    for i in range(30 + d.lb_ttl + 20):
         rec, _ = d.step(_frame(i), {1: BOX, 2: [450.0, 100.0, 630.0, 300.0]}, {1: 0.9, 2: 0.8}, None,
                         {1: (2, 0.9), 2: (4, 0.8)}, lightbar_fn=lb)
         recs.append(rec)
@@ -112,8 +112,8 @@ def test_strict_sluzba_belka_tylko_z_detekcji():
     assert all(c == {1} for c in calls)  # wycinki tylko dla tracku sluzby
     on = [r for r in recs if r["emergency_active"]]
     assert on[0]["vehicles"][0]["lightbar_box_2d"] == [240, 105, 360, 135]
-    # Po 30. klatce + LIGHTBAR_TTL bez detekcji: pole pominiete, alarm (miganie) trwa.
-    late = recs[30 + decision.LIGHTBAR_TTL + 1:]
+    # Po 30. klatce + LIGHTBAR_TTL_S (w klatkach d.lb_ttl) bez detekcji: pole pominiete, alarm trwa.
+    late = recs[30 + d.lb_ttl + 1:]
     assert any(r["emergency_active"] for r in late)
     assert all("lightbar_box_2d" not in v for r in late for v in r["vehicles"])
 
@@ -146,22 +146,22 @@ def test_strict_glosy_przechodza_na_zwykly_konczy_alarm():
 
 
 def test_wiek_ramki_belki_od_detekcji():
-    """Ramka belki z jednej detekcji (klatka 15) nie moze przetrwac dluzej niz LIGHTBAR_TTL
+    """Ramka belki z jednej detekcji (klatka 15) nie moze przetrwac dluzej niz LIGHTBAR_TTL_S
     od tej klatki, takze gdy pojazd znika, a alarm trwa z podtrzymania histerezy."""
     d = Decider(FPS, W, H, strict=True)
     lb_box = [240.0, 105.0, 360.0, 135.0]
     det_n = 15
-    gone = det_n + decision.LIGHTBAR_TTL + 1
+    gone = det_n + d.lb_ttl + 1
 
     def lb(boxes):
         return {t: ([(lb_box, 0, 0.9)] if d.n == det_n else []) for t in boxes}
 
     late_boxes = []
-    for i in range(60):
+    for i in range(gone + 30):
         vis = i < gone
         rec, _ = d.step(_frame(i), {1: BOX} if vis else {}, {1: 0.9} if vis else {}, None,
                         {1: (0, 0.9)} if vis else {}, lightbar_fn=lb)
-        if i > det_n + decision.LIGHTBAR_TTL and any("lightbar_box_2d" in v for v in rec["vehicles"]):
+        if i > det_n + d.lb_ttl and any("lightbar_box_2d" in v for v in rec["vehicles"]):
             late_boxes.append(i)
     assert late_boxes == []
 
@@ -288,3 +288,128 @@ def test_ramka_z_migania_za_nisko_odrzucona(monkeypatch):
         rec, _ = d.step(_frame(i), {1: BOX}, {1: 0.9}, None, {1: (0, 0.9)})
         got += [v.get("lightbar_box_2d") for v in rec["vehicles"]]
     assert got and all(b is None for b in got)
+
+
+# ---------------------------------------------------------------- sledzenie (KLT) i geometria belki
+
+
+def _moving_frame(x1: int, y1: int, i: int, tex: np.ndarray) -> np.ndarray:
+    """Pojazd z tekstura (do KLT) i niebieska belka na dachu migajaca 4 kl. wl. / 4 kl. wyl."""
+    f = np.full((H, W, 3), 40, np.uint8)
+    h, w = tex.shape
+    f[y1 + 20:y1 + h, x1:x1 + w] = tex[20:, :, None]
+    if (i // 4) % 2 == 0:
+        f[y1 + 4:y1 + 16, x1 + 60:x1 + 140] = (255, 0, 0)
+    return f
+
+
+def test_przerwy_w_detekcji_ramka_podaza_za_pojazdem():
+    """Detekcja gubiona co 3. klatke i raz na 12 klatek (0,4 s) przy ruchu 4 px/klatke:
+    alarm trwa bez przerw, box_2d w klatkach bez detekcji z predykcji KLT (blad < 10% szerokosci).
+    Zamrozona ramka w dlugiej przerwie odjechalaby o 48 px (24% szerokosci)."""
+    rng = np.random.default_rng(0)
+    import cv2
+    tex = cv2.GaussianBlur(rng.integers(0, 200, (120, 200), dtype=np.uint8), (5, 5), 0)
+    d = Decider(FPS, W, H)
+    first = None
+    gap_errs = []
+    for i in range(80):
+        x1, y1 = 40 + 4 * i, 120
+        true = [x1, y1, x1 + 200, y1 + 120]
+        seen = i % 3 != 2 and not 50 <= i < 62
+        tr = {1: [float(v) for v in true]} if seen else {}
+        rec, active = d.step(_moving_frame(x1, y1, i, tex), tr, {1: 0.9} if seen else {})
+        if rec["emergency_active"] and first is None:
+            first = i
+        if first is not None:
+            assert rec["emergency_active"], i
+            assert len(rec["vehicles"]) == 1
+            b = rec["vehicles"][0]["box_2d"]
+            err = max(abs(a - c) for a, c in zip(b, true))
+            assert err < 0.1 * 200, (i, b, true)
+            if not seen:
+                gap_errs.append(err)
+                assert active[1]["held"] is True
+    assert first is not None and first < 30
+    assert len(gap_errs) > 12
+
+
+def test_lb_mem_skaluje_sie_z_ramka_pojazdu():
+    """Belka nad ucieta ramka (srodek 0,1 h nad gorna krawedzia) przypisana do pojazdu; gdy ramka
+    pojazdu rosnie 2x, ramka belki skaluje sie razem z nia (ulamki szerokosci i wysokosci)."""
+    from app.pipeline import current_lightbars
+
+    d = Decider(FPS, W, H, strict=True)
+    flat = np.full((H, W, 3), 40, np.uint8)
+    a, b = [200.0, 150.0, 300.0, 250.0], [150.0, 100.0, 350.0, 300.0]
+    lb = [220.0, 130.0, 280.0, 150.0]
+    d.step(flat, {1: a}, {1: 0.9}, None, {1: (2, 0.9)}, lightbar_fn=lambda bx: {t: [(lb, 0, 0.9)] for t in bx})
+    assert d.lb_mem[1][0] == lb
+    d.step(flat, {1: b}, {1: 0.9}, None, {1: (2, 0.9)}, lightbar_fn=lambda bx: None)
+    assert current_lightbars(d.lb_mem, {1: b}, d.n - 1) == [([190, 60, 310, 100], 0, 0.9)]
+    assert decision.project_box(lb, a, b) == [190.0, 60.0, 310.0, 100.0]
+
+
+def test_assign_lightbars_belka_nad_ramka():
+    veh = {1: [100.0, 100.0, 300.0, 300.0]}
+    above = ([150.0, 60.0, 250.0, 80.0], 0, 0.9)  # srodek 0,15 h nad ramka
+    too_high = ([150.0, 20.0, 250.0, 40.0], 0, 0.9)  # srodek 0,35 h nad ramka
+    margin = ([270.0, 110.0, 340.0, 130.0], 0, 0.9)  # srodek x = 305, w marginesie 5%
+    assert set(decision.assign_lightbars(veh, [above])) == {1}
+    assert decision.assign_lightbars(veh, [too_high]) == {}
+    assert set(decision.assign_lightbars(veh, [margin])) == {1}
+
+
+def test_krawedz_kadru_nie_tnie_sluzby():
+    """Pojazd przy lewej krawedzi kadru: bez typu sluzby ocena ograniczona do 0,49 (brak alarmu),
+    z typem sluzby (glosy) alarm."""
+    box = [0.0, 100.0, 200.0, 300.0]
+
+    def frame(i):
+        f = np.full((H, W, 3), 40, np.uint8)
+        phase = (i // 4) % 4
+        if phase == 0:
+            f[110:130, 40:100] = (0, 0, 255)
+        elif phase == 2:
+            f[110:130, 100:160] = (255, 0, 0)
+        return f
+
+    assert decision.touches_edge(box, (H, W, 3))
+    plain = Decider(FPS, W, H)
+    svc = Decider(FPS, W, H, use_service=True)
+    n_plain = n_svc = 0
+    for i in range(60):
+        n_plain += plain.step(frame(i), {1: box}, {1: 0.9})[0]["emergency_active"]
+        n_svc += svc.step(frame(i), {1: box}, {1: 0.9}, None, {1: (2, 0.9)})[0]["emergency_active"]
+    assert n_plain == 0
+    assert n_svc > 0
+
+
+def test_ramki_w_kadrze_przy_wyjezdzie_przez_krawedz():
+    """Sluzba wyjezdza przez lewa krawedz (detekcja przycieta do x1=0, predykcja KLT ujemna):
+    box_2d i lightbar_box_2d zawsze w granicach kadru."""
+    import cv2
+    rng = np.random.default_rng(1)
+    tex = cv2.GaussianBlur(rng.integers(0, 200, (120, 200), dtype=np.uint8), (5, 5), 0)
+    d = Decider(FPS, W, H, use_service=True)
+    got = 0
+    for i in range(60):
+        x1 = 40 - 3 * i
+        f = np.full((H, W, 3), 40, np.uint8)
+        xs = max(0, x1)
+        f[140:240, xs:max(0, x1 + 200)] = tex[20:, xs - x1:][:, :max(0, x1 + 200) - xs, None]
+        if (i // 4) % 2 == 0 and x1 + 140 > 0:
+            f[104:116, max(0, x1 + 60):x1 + 140] = (255, 0, 0)
+        box = [float(xs), 120.0, float(max(xs + 1, x1 + 200)), 240.0]
+        seen = i % 3 != 2
+        fn = (lambda bx, k=x1: {t: [([k + 60.0, 104.0, k + 140.0, 116.0], 0, 0.9)] for t in bx}) \
+            if seen and i < 10 else None
+        rec, _ = d.step(f, {1: box} if seen else {}, {1: 0.9} if seen else {}, None,
+                        {1: (2, 0.9)} if seen else None, lightbar_fn=fn)
+        for v in rec["vehicles"]:
+            got += 1
+            for k in ("box_2d", "lightbar_box_2d"):
+                if k in v:
+                    x1b, y1b, x2b, y2b = v[k]
+                    assert 0 <= x1b <= x2b <= W and 0 <= y1b <= y2b <= H, (i, k, v[k])
+    assert got > 0

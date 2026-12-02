@@ -5,7 +5,7 @@ oraz (opcjonalnie) detekcje lightbara i pojazdow sluzb w postaci (box, klasa, pe
 Wyjscie: rekord JSONL i slownik aktywnych pojazdow do rysowania.
 
 Uzywane przez `app.pipeline` (ultralytics) i wariant DL Streamer. Modul nie importuje
-ultralytics: tylko cv2, numpy, stdlib i `app.flash`.
+ultralytics: tylko cv2, numpy, stdlib, `app.flash` i `app.motion` (KLT).
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from app.flash import FlashDetector, candidate_roi
+from app.flash import FlashDetector
+from app.motion import KltPredictor
 
 
 def _env_f(name: str, default: float) -> float:
@@ -32,7 +33,19 @@ OFF_S = _env_f("OFF_S", 1.0)
 LIGHTBAR_ON_BOOST_CONF = _env_f("LIGHTBAR_ON_BOOST_CONF", 0.5)
 LIGHTBAR_BOOST = _env_f("LIGHTBAR_BOOST", 0.15)
 LIGHTBAR_OFF_PENALTY = _env_f("LIGHTBAR_OFF_PENALTY", 0.2)
-LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))
+LIGHTBAR_TTL = int(_env_f("LIGHTBAR_TTL", 6))  # klatki: ramka z migania i rysowanie w app.pipeline
+LIGHTBAR_TTL_S = _env_f("LIGHTBAR_TTL_S", 1.5)  # s: ramka z detektora belki (lb_mem) przesuwana z pojazdem
+# Track zgubiony przez detektor: przez LOST_PRED_S s ramka z predykcji KLT (app.motion), na niej
+# dalej liczone miganie; dopasowana detekcja = BOX_SMOOTH * detekcja + (1 - BOX_SMOOTH) * predykcja
+# (gdy IoU >= BOX_SMOOTH_IOU).
+LOST_PRED_S = _env_f("LOST_PRED_S", 0.6)
+BOX_SMOOTH = _env_f("BOX_SMOOTH", 0.72)
+BOX_SMOOTH_IOU = 0.35
+# Pas przypisania belki do pojazdu (ulamki wysokosci od gornej krawedzi ramki; YOLO ucina lampy)
+# i margines w poziomie (ulamek szerokosci).
+LB_ASSIGN_ABOVE = 0.25
+LB_ASSIGN_BELOW = 0.6
+LB_ASSIGN_MARGIN_X = 0.05
 # Klasy belki, ktorych ramka trafia do lightbar_box_2d pojazdu w alarmie:
 # 0 swiatla_wlaczone, 1 swiatla_wylaczone, 2 detektor zapasowy (belka bez stanu wl./wyl.).
 # Ramka belki z detektora migania (app.flash: obszar migajacych pikseli w gornej czesci ramki
@@ -87,6 +100,7 @@ class TrackState:
     last_box: list[int] | None = None
     last_lightbar: list[int] | None = None
     last_lightbar_n: int = -(10**9)  # klatka, w ktorej detektor belki ostatnio dal ramke
+    last_lightbar_ttl: int = LIGHTBAR_TTL  # ile klatek od last_lightbar_n ramka jest wazna
     last_conf: float = 0.0
     last_score: float = 0.0
     last_seen: int = 0
@@ -155,7 +169,8 @@ def combine_confidence(flash_score: float, vehicle_conf: float) -> float:
 
 
 def assign_lightbars(vehicle_boxes: dict[int, list[float]], lb_dets: list[Det]):
-    """Przypisuje ramke lightbara do pojazdu, gdy jej srodek lezy w gornych 60% ramki pojazdu.
+    """Przypisuje ramke lightbara do pojazdu, gdy jej srodek lezy w pasie dachu: y od
+    y1 - 0,25 h (belka nad ucieta ramka) do y1 + 0,6 h, x z marginesem 5% szerokosci.
 
     Zwraca {track_id: (box, cls, conf)}; przy kilku kandydatach wybiera najpewniejszy.
     """
@@ -164,7 +179,9 @@ def assign_lightbars(vehicle_boxes: dict[int, list[float]], lb_dets: list[Det]):
         cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         best, best_area = None, None
         for tid, (x1, y1, x2, y2) in vehicle_boxes.items():
-            if x1 <= cx <= x2 and y1 <= cy <= y1 + 0.6 * (y2 - y1):
+            w, h = x2 - x1, y2 - y1
+            if (x1 - LB_ASSIGN_MARGIN_X * w <= cx <= x2 + LB_ASSIGN_MARGIN_X * w
+                    and y1 - LB_ASSIGN_ABOVE * h <= cy <= y1 + LB_ASSIGN_BELOW * h):
                 area = (x2 - x1) * (y2 - y1)
                 if best is None or area < best_area:
                     best, best_area = tid, area
@@ -178,6 +195,25 @@ def iou(a, b) -> float:
     inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / ua if ua > 0 else 0.0
+
+
+def project_box(rel_box, vbox_then, vbox_now) -> list[float]:
+    """Ramka zapamietana wzgledem pojazdu (vbox_then) przeniesiona na jego obecna ramke.
+
+    Geometria w ulamkach szerokosci i wysokosci pojazdu: skaluje sie przy zblizaniu i oddalaniu.
+    """
+    ax1, ay1, ax2, ay2 = vbox_then
+    bx1, by1, bx2, by2 = vbox_now
+    sx = (bx2 - bx1) / (ax2 - ax1) if ax2 - ax1 > 0 else 1.0
+    sy = (by2 - by1) / (ay2 - ay1) if ay2 - ay1 > 0 else 1.0
+    return [bx1 + (rel_box[0] - ax1) * sx, by1 + (rel_box[1] - ay1) * sy,
+            bx1 + (rel_box[2] - ax1) * sx, by1 + (rel_box[3] - ay1) * sy]
+
+
+def clip_box(box, shape) -> list[float]:
+    H, W = shape[:2]
+    return [min(max(float(box[0]), 0.0), W), min(max(float(box[1]), 0.0), H),
+            min(max(float(box[2]), 0.0), W), min(max(float(box[3]), 0.0), H)]
 
 
 def touches_edge(box, shape, margin: int = 3) -> bool:
@@ -282,16 +318,21 @@ def service_gate(votes: TypeVotes | None, tid: int, lightbar_on_recent: bool, st
     return votes.is_service(tid) or lightbar_on_recent
 
 
-def match_lost_tracks(tracks: dict[int, list[float]], hyst: Hysteresis, frame: int) -> dict[int, int]:
-    """Nowe numery trackow, ktore pokrywaja sie (IoU > 0,3) z niedawno zgubionym trackiem."""
+def match_lost_tracks(tracks: dict[int, list[float]], hyst: Hysteresis, frame: int,
+                      predicted: dict[int, list[float]] | None = None) -> dict[int, int]:
+    """Nowe numery trackow, ktore pokrywaja sie (IoU > 0,3) z niedawno zgubionym trackiem.
+
+    predicted: {tid: box} z predykcji ruchu (KLT); dla zgubionego tracku zastepuje ostatnia ramke.
+    """
     out: dict[int, int] = {}
-    lost = {t: st for t, st in hyst.states.items()
+    predicted = predicted or {}
+    lost = {t: predicted.get(t, st.last_box) for t, st in hyst.states.items()
             if t not in tracks and st.last_box and frame - st.last_seen <= hyst.off_frames}
     for tid, box in tracks.items():
         if tid in hyst.states or not lost:
             continue
-        best = max(lost, key=lambda t: iou(box, lost[t].last_box))
-        if iou(box, lost[best].last_box) > 0.3:
+        best = max(lost, key=lambda t: iou(box, lost[t]))
+        if iou(box, lost[best]) > 0.3:
             out[tid] = best
             del lost[best]
     return out
@@ -305,7 +346,7 @@ class Decider:
 
     step() przyjmuje wyniki detektorow z jednej klatki i zwraca (rekord JSONL, aktywne).
     `lb_dets=None` / `service_dets=None`: detektor nie byl uruchamiany w tej klatce
-    (pamiec ramek lightbara dziala dalej przez LIGHTBAR_TTL, glosy typu sie nie zmieniaja).
+    (pamiec ramek lightbara dziala dalej przez LIGHTBAR_TTL_S, glosy typu sie nie zmieniaja).
     Pusta lista: detektor uruchomiony, nic nie znalazl.
 
     use_service: czy alarm wymaga typu sluzby (albo swiecacego lightbara). Wlacza sie tez
@@ -320,10 +361,10 @@ class Decider:
     (detektor belki pominiety w tej klatce). Zastepuje lb_dets.
 
     Kazdy element `active` ({track_id: dict}) ma klucze: confidence, box_2d,
-    lightbar_box_2d (ramka z detektora belki przesuwana z pojazdem przez LIGHTBAR_TTL
-    klatek od ostatniej detekcji, inaczej None), score (ocena migania 0..1), type (nazwa typu z SERVICE_NAMES,
+    lightbar_box_2d (ramka z detektora belki przenoszona na ramke pojazdu przez LIGHTBAR_TTL_S s
+    od ostatniej detekcji, inaczej None), score (ocena migania 0..1), type (nazwa typu z SERVICE_NAMES,
     "LIGHTBAR" gdy brak glosow, None bez detektora sluzb), held (True, gdy pojazd
-    zgubiony przez detektor i podtrzymany z ostatniej ramki) oraz label (tylko z detektorem
+    zgubiony przez detektor: ramka z predykcji KLT do LOST_PRED_S s, potem ostatnia ramka) oraz label (tylko z detektorem
     sluzb, jak type).
 
     Po step() atrybut `strobe_energy` to najwyzsza ocena migania z `app.flash` wsrod
@@ -336,6 +377,13 @@ class Decider:
         self.width, self.height = int(width), int(height)
         self.flash = FlashDetector(fps=self.fps)
         self.hyst = Hysteresis(off_frames=max(1, int(round(OFF_S * self.fps))))
+        self.klt = KltPredictor()
+        self.pred_frames = max(1, int(round(LOST_PRED_S * self.fps)))  # ile klatek predykcji po zgubieniu
+        self.last_det: dict[int, int] = {}  # ostatnia klatka z detekcja tracku (nie z predykcji)
+        self.vconf: dict[int, float] = {}  # ostatnia pewnosc detektora pojazdow dla tracku
+        self.lb_ttl = max(1, int(round(LIGHTBAR_TTL_S * self.fps)))  # wiek ramki z lb_mem (klatki)
+        # lb_mem: {tid: (ramka belki, klasa, pewnosc, klatka detekcji, ramka pojazdu w tej klatce)};
+        # ramka belki przenoszona na obecna ramke pojazdu przez project_box.
         self.lb_mem: dict[int, tuple[list[float], int, float, int, list[float]]] = {}
         self.flash_mem: dict[int, tuple[list[int], int, list[float]]] = {}  # ramka z migania, klatka, pojazd
         self.lb_hits: dict[int, deque] = {}  # ostatnie LIGHTBAR_ALARM_M wywolan belki: 1 = swiatla_wlaczone
@@ -349,12 +397,35 @@ class Decider:
         self.lightbar_without_alarm = False  # po step(): belka wl. na tracku bez alarmu
         self.strobe_energy = 0.0  # najwyzsza ocena migania z app.flash w ostatniej klatce (0..1)
 
+    def _predicted(self, preds: dict[int, list[float]], tracks: dict[int, list[float]], n: int,
+                   shape) -> dict[int, list[float]]:
+        """Ramki z KLT dla trackow niewidocznych w tej klatce, zgubionych <= LOST_PRED_S temu."""
+        out: dict[int, list[float]] = {}
+        for tid, last in list(self.last_det.items()):
+            if tid in tracks:
+                continue
+            p = preds.get(tid)
+            if n - last <= self.pred_frames and p is not None:
+                c = clip_box(p, shape)
+                area = (p[2] - p[0]) * (p[3] - p[1])
+                # Pojazd w wiekszosci poza kadrem: koniec predykcji.
+                if c[2] - c[0] >= 4 and c[3] - c[1] >= 4 and area > 0 and \
+                        (c[2] - c[0]) * (c[3] - c[1]) >= 0.5 * area:
+                    out[tid] = c
+                    continue
+            self.klt.forget(tid)
+            del self.last_det[tid]
+            self.vconf.pop(tid, None)
+        return out
+
     def step(self, frame_bgr: np.ndarray, tracks: dict[int, list[float]], confs: dict[int, float],
              lb_dets: list[Det] | None = None, service_dets: list[Det] | dict | None = None,
              lightbar_fn: Callable[[dict[int, list[float]]], dict[int, list[Det]] | None] | None = None):
         n = self.n
+        t = n / self.fps
         frame = frame_bgr
         flash, hyst, lb_mem, lb_on_last = self.flash, self.hyst, self.lb_mem, self.lb_on_last
+        lb_ttl = self.lb_ttl
 
         # Typ pojazdu: glos dla tracku (po IoU albo wprost z klasy detektora sledzacego).
         if service_dets is not None:
@@ -367,22 +438,36 @@ class Decider:
                     self.votes.add(tid, cls, conf)
         votes = self.votes
 
-        # Zmiana numeru tracku przez ByteTrack: nowy track przejmuje historie zgubionego.
-        for new_tid, old_tid in match_lost_tracks(tracks, hyst, n).items():
+        # Ruch: przewidziane ramki wszystkich znanych trackow (KLT na zmniejszonej szarej klatce).
+        preds = self.klt.predict(frame)
+
+        # Zmiana numeru tracku przez ByteTrack: nowy track przejmuje historie zgubionego
+        # (porownanie z przewidziana ramka zgubionego).
+        for new_tid, old_tid in match_lost_tracks(tracks, hyst, n, preds).items():
             flash.inherit(old_tid, new_tid)
             hyst.states[new_tid] = hyst.states.pop(old_tid)
-            if old_tid in lb_mem:
-                lb_mem[new_tid] = lb_mem.pop(old_tid)
-            if old_tid in self.lb_hits:
-                self.lb_hits[new_tid] = self.lb_hits.pop(old_tid)
-            if old_tid in self.flash_mem:
-                self.flash_mem[new_tid] = self.flash_mem.pop(old_tid)
-            if old_tid in lb_on_last:
-                lb_on_last[new_tid] = lb_on_last.pop(old_tid)
+            self.klt.inherit(old_tid, new_tid)
+            if old_tid in preds:
+                preds[new_tid] = preds.pop(old_tid)
+            for mem in (lb_mem, self.lb_hits, self.flash_mem, lb_on_last, self.last_det, self.vconf):
+                if old_tid in mem:
+                    mem[new_tid] = mem.pop(old_tid)
             if votes is not None:
                 votes.inherit(old_tid, new_tid)
 
-        # Lightbar: ramka pamietana wzgledem pojazdu.
+        # Wygladzanie: detekcja zblizona do predykcji = 0,72 detekcji + 0,28 predykcji.
+        tracks = dict(tracks)
+        for tid, b in tracks.items():
+            p = preds.get(tid)
+            if p is not None and iou(b, p) >= BOX_SMOOTH_IOU:
+                tracks[tid] = clip_box([BOX_SMOOTH * float(x) + (1 - BOX_SMOOTH) * y for x, y in zip(b, p)],
+                                       frame.shape)
+            self.last_det[tid] = n
+            self.vconf[tid] = float(confs.get(tid, self.vconf.get(tid, 0.0)))
+        self.klt.update(tracks)
+        predicted = self._predicted(preds, tracks, n, frame.shape)
+
+        # Lightbar: ramka pamietana wzgledem pojazdu (tylko tracki z detekcji).
         if lightbar_fn is not None:
             svc = {t: b for t, b in tracks.items() if votes is not None and votes.is_service(t)}
             per_track = lightbar_fn(svc) if svc else None
@@ -406,9 +491,8 @@ class Decider:
             self.lb_hits.setdefault(tid, deque(maxlen=LIGHTBAR_ALARM_M)).append(int(hit))
         for tid, (box, cls, conf) in lb_assigned.items():
             prev = lb_mem.get(tid)
-            if LIGHTBAR_EMA < 1 and prev and prev[1] == cls and n - prev[3] <= LIGHTBAR_TTL:
-                pdx, pdy = tracks[tid][0] - prev[4][0], tracks[tid][1] - prev[4][1]
-                old_box = [prev[0][0] + pdx, prev[0][1] + pdy, prev[0][2] + pdx, prev[0][3] + pdy]
+            if LIGHTBAR_EMA < 1 and prev and prev[1] == cls and n - prev[3] <= lb_ttl:
+                old_box = project_box(prev[0], prev[4], tracks[tid])
                 if iou(old_box, box) >= 0.2:
                     box = [LIGHTBAR_EMA * b + (1 - LIGHTBAR_EMA) * o for b, o in zip(box, old_box)]
             lb_mem[tid] = (box, cls, conf, n, tracks[tid])
@@ -416,26 +500,28 @@ class Decider:
                 lb_on_last[tid] = n
 
         flash.set_frame(frame)
+        boxes = {**tracks, **predicted}
         cands: dict[int, tuple] = {}
         strobe = 0.0
-        for tid, box in tracks.items():
+        for tid, box in boxes.items():
             if min(box[2] - box[0], box[3] - box[1]) < MIN_BOX_FRAC * self.width:
                 continue  # za maly pojazd: kilka pikseli swiatla, szum kompresji
-            roi_box = candidate_roi(box, frame.shape)
+            lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
+            service = (votes is not None and votes.is_service(tid)) or lb_recent
+            fr = flash.update(tid, frame, box, t, service=service)
+            roi_box = fr.roi_box
             if roi_box is None:
                 continue
-            x1, y1, x2, y2 = roi_box
-            fr = flash.update(tid, frame[y1:y2, x1:x2], roi_box)
             score = fr.score
             strobe = max(strobe, fr.score)
             lb_box = None  # tylko ramka z detektora belki (swiatla_wlaczone), bez zgadywania
             lb_seen = None  # klatka, w ktorej detektor faktycznie widzial belke
+            lb_age = lb_ttl
             mem = lb_mem.get(tid)
-            if mem and n - mem[3] <= LIGHTBAR_TTL:
+            if mem and n - mem[3] <= lb_ttl:
                 mbox, mcls, mconf, _, vbox_then = mem
-                # Przesuniecie ramki lightbara razem z pojazdem.
-                dx, dy = box[0] - vbox_then[0], box[1] - vbox_then[1]
-                det_box = [mbox[0] + dx, mbox[1] + dy, mbox[2] + dx, mbox[3] + dy]
+                # Ramka lightbara przeniesiona na obecna ramke pojazdu (ulamki szer. i wys.).
+                det_box = project_box(mbox, vbox_then, box)
                 if mcls == 0 and mconf >= LIGHTBAR_ON_BOOST_CONF and score > 0:
                     score = min(1.0, score + LIGHTBAR_BOOST)
                 elif mcls == 1 and mconf >= LIGHTBAR_ON_BOOST_CONF:
@@ -450,27 +536,31 @@ class Decider:
                 self.flash_mem[tid] = (fb, n, box)
             fm = self.flash_mem.get(tid)
             if lb_box is None and LIGHTBAR_FLASH_BOX and fm and n - fm[1] <= LIGHTBAR_TTL:
-                # Ramka pikseli migajacych w gornej czesci pojazdu, przesuwana razem z pojazdem.
-                fdx, fdy = box[0] - fm[2][0], box[1] - fm[2][1]
-                lb_box = [fm[0][0] + fdx, fm[0][1] + fdy, fm[0][2] + fdx, fm[0][3] + fdy]
-                lb_seen = fm[1]
-            if lb_box is None and mem and n - mem[3] <= LIGHTBAR_TTL and mem[1] == LB_FALLBACK \
+                # Ramka pikseli migajacych w gornej czesci pojazdu, przenoszona razem z pojazdem.
+                lb_box = project_box(fm[0], fm[2], box)
+                lb_seen, lb_age = fm[1], LIGHTBAR_TTL
+            if lb_box is None and mem and n - mem[3] <= lb_ttl and mem[1] == LB_FALLBACK \
                     and LB_FALLBACK in LIGHTBAR_BOX_CLASSES:
                 lb_box = det_box
                 lb_seen = mem[3]
             # Pojazd uciety przez krawedz kadru: ksztalt obszaru zmienia sie z klatki na klatke.
-            if touches_edge(box, frame.shape):
+            # Sluzby (glosy typu albo swiecaca belka) bez limitu: maja dac alarm takze przy krawedzi.
+            if touches_edge(box, frame.shape) and not service:
                 score = min(score, 0.49)
             if DEBUG and fr.score > 0:
                 print(f"dbg f={n} t={tid} s={score:.2f} "
                       + " ".join(f"{k}={v:.2f}" for k, v in fr.per_color.items())
-                      + f" peak={fr.peak} box={_ibox(box)}", file=sys.stderr)
-            cands[tid] = (box, lb_box, score, roi_box, fr.peak, lb_seen)
+                      + f" peak={fr.peak} box={_ibox(box)} pred={tid in predicted}", file=sys.stderr)
+            if lb_box is not None:
+                lb_box = clip_box(lb_box, frame.shape)
+                if lb_box[2] - lb_box[0] < 1 or lb_box[3] - lb_box[1] < 1:
+                    lb_box = None  # belka przeniesiona poza kadr
+            cands[tid] = (box, lb_box, score, roi_box, fr.peak, lb_seen, lb_age)
 
         suppressed = suppress_overlaps({t: (c[0], c[4], c[2]) for t, c in cands.items()})
         suppressed |= flash.reflections([t for t, c in cands.items() if c[2] >= FLASH_ON])
         active: dict[int, dict] = {}
-        for tid, (box, lb_box, score, roi_box, _, lb_seen) in cands.items():
+        for tid, (box, lb_box, score, roi_box, _, lb_seen, lb_age) in cands.items():
             lb_recent = n - lb_on_last.get(tid, -(10**9)) <= self.gate_frames
             lb_alarm = (self.lightbar_alarm and self.strict
                         and sum(self.lb_hits.get(tid, ())) >= LIGHTBAR_ALARM_K)
@@ -488,8 +578,9 @@ class Decider:
                 st.last_lightbar = _ibox(lb_box)
                 # Wiek ramki liczony od detekcji, nie od klatki, w ktorej ja przesunieto.
                 st.last_lightbar_n = lb_seen
+                st.last_lightbar_ttl = lb_age
             if flashing:
-                st.last_conf = combine_confidence(score, confs[tid])
+                st.last_conf = combine_confidence(score, self.vconf.get(tid, 0.0))
                 st.last_score = score
             if is_active and tid not in suppressed:
                 active[tid] = {
@@ -497,12 +588,12 @@ class Decider:
                     "box_2d": box,
                     "lightbar_box_2d": _ibox(lb_box) if lb_box is not None else None,
                     "score": score,
-                    "held": False,
+                    "held": tid in predicted,
                 }
-        for tid, st in hyst.held(n, set(tracks)):
+        for tid, st in hyst.held(n, set(boxes)):
             active[tid] = {"confidence": st.last_conf, "box_2d": st.last_box,
                            "lightbar_box_2d": (st.last_lightbar
-                                               if n - st.last_lightbar_n <= LIGHTBAR_TTL else None),
+                                               if n - st.last_lightbar_n <= st.last_lightbar_ttl else None),
                            "score": st.last_score, "held": True}
         if self.strict and votes is not None:
             # Tryb pojazdy: podtrzymanie histerezy nie moze trzymac alarmu na tracku,
@@ -515,12 +606,12 @@ class Decider:
                 v["type"] = SERVICE_NAMES.get(lab, "?") if lab is not None else "LIGHTBAR"
                 v["label"] = v["type"]
         active = dedupe_active(active)
-        flash.step(max_age_frames=hyst.off_frames * 2)
+        flash.step(t, max_age_s=2 * OFF_S)
 
-        # Do pomiarow: track z detekcja belki swiatla_wlaczone (nie starsza niz LIGHTBAR_TTL), bez alarmu.
+        # Do pomiarow: track z detekcja belki swiatla_wlaczone (nie starsza niz LIGHTBAR_TTL_S), bez alarmu.
         self.lightbar_without_alarm = any(
-            m[1] == 0 and n - m[3] <= LIGHTBAR_TTL and t in tracks and t not in active
-            for t, m in lb_mem.items())
+            m[1] == 0 and n - m[3] <= lb_ttl and k in tracks and k not in active
+            for k, m in lb_mem.items())
         rec = build_record(n, list(active.values()))
         self.strobe_energy = float(strobe)
         self.n += 1

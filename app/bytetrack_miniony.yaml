@@ -1,0 +1,12 @@
+# ByteTrack dla app.pipeline (MIN-40). Na bazie ultralytics/cfg/trackers/bytetrack.yaml.
+# Zmiany: track_buffer 30 -> 60 (dluzsze przetrzymanie zgubionego tracku, mniej zmian numeru),
+# new_track_thresh 0.25 -> 0.3 (mniej nowych trackow ze slabych detekcji).
+# track_low_thresh dziala tylko powyzej VEHICLE_CONF (conf w .track() odcina wczesniej).
+
+tracker_type: bytetrack
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.3
+track_buffer: 60
+match_thresh: 0.8
+fuse_score: True
