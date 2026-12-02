@@ -1,4 +1,6 @@
 """Interfejs Streamlit: analiza nagrania MP4 pod kątem pojazdów uprzywilejowanych."""
+import base64
+import html
 import inspect
 import io
 import json
@@ -12,6 +14,7 @@ import wave
 from datetime import datetime
 from pathlib import Path
 
+import altair as alt
 import cv2
 import numpy as np
 import pandas as pd
@@ -254,10 +257,11 @@ with st.sidebar:
         help="CPU działa wszędzie. GPU i NPU wymagają sprzętu Intela ze sterownikami OpenVINO. "
              f"Domyślnie: {default_dev} (zależnie od urządzeń widzianych przez OpenVINO).",
     )
-    v_conf = st.slider("Próg pewności pojazdów", 0.05, 0.95, 0.30, 0.05,
+    # number_input zamiast suwaka: wartosc suwaka jest rysowana kolorem akcentu (3,4:1 na tle panelu)
+    v_conf = st.number_input("Próg pewności pojazdów", 0.05, 0.95, 0.30, 0.05, format="%.2f",
                        disabled=kuba, help="Wyłączone: silnik Kuby ma próg wpisany na stałe."
                        if kuba else None)
-    l_conf = st.slider("Próg belki", 0.05, 0.95, 0.25, 0.05,
+    l_conf = st.number_input("Próg belki", 0.05, 0.95, 0.25, 0.05, format="%.2f",
                        disabled=kuba or coco or l_name == "Brak",
                        help="Wyłączone: silnik Kuby ma próg wpisany na stałe, a tryb COCO i wybór "
                             "„Brak” nie używają modelu belki." if (kuba or coco or l_name == "Brak") else None)
@@ -333,7 +337,13 @@ if source_mode == "Film testowy":
         local_path = str(FILMS_DIR / film)
         thumb = _thumbnail(local_path)
         if thumb:
-            st.image(thumb, caption=f"Pierwsza klatka: {film}", width=320)
+            # st.image nie ma atrybutu alt; obraz jako <img alt> (WCAG 1.1.1)
+            alt_txt = html.escape(f"Pierwsza klatka filmu {film}")
+            b64 = base64.b64encode(thumb).decode()
+            st.html(f'<figure style="margin:0"><img src="data:image/jpeg;base64,{b64}" '
+                    f'alt="{alt_txt}" width="320" style="max-width:100%;height:auto">'
+                    f'<figcaption style="font-size:0.875rem">Pierwsza klatka: {html.escape(film)}</figcaption>'
+                    f'</figure>')
     else:
         st.info(f"Brak filmów testowych: katalog {FILMS_DIR} nie istnieje albo nie ma plików MP4. "
                 "Katalog zmienisz zmienną POJAZDY_FILMY_DIR. Wybierz inne źródło.")
@@ -473,7 +483,13 @@ with c1:
     df_alarm = pd.DataFrame({"Klatka": frames,
                              "Alarm": [1 if r.get("emergency_active") else 0 for r in records]}
                             ).set_index("Klatka")
-    st.area_chart(df_alarm, color=ALARM_COLOR, height=200)
+    alarm_chart = (alt.Chart(df_alarm.reset_index())
+                   .mark_area(color=ALARM_COLOR, interpolate="step-after")
+                   .encode(x=alt.X("Klatka:Q"), y=alt.Y("Alarm:Q", scale=alt.Scale(domain=[0, 1])))
+                   .properties(height=200, description=(
+                       f"Wykres alarmu w kolejnych klatkach: alarm w {active} z {total} klatek, "
+                       f"pierwszy w klatce {alarm_idx[0] if alarm_idx else 'brak'}.")))
+    st.altair_chart(alarm_chart, width="stretch")
 with c2:
     has_strobe = any("strobe_energy" in r for r in records)
     cols = {"Maks. pewność detekcji (0–1)": [
@@ -487,6 +503,14 @@ with c2:
     else:
         st.caption("Pewność detekcji w kolejnych klatkach (silnik nie zwraca energii błysków).")
     df_conf = pd.DataFrame({"Klatka": frames, **cols}).set_index("Klatka")
-    st.line_chart(df_conf, color=colors, height=200)
+    long = df_conf.reset_index().melt("Klatka", var_name="Seria", value_name="Wartość")
+    conf_chart = (alt.Chart(long).mark_line()
+                  .encode(x="Klatka:Q", y=alt.Y("Wartość:Q", scale=alt.Scale(domain=[0, 1])),
+                          color=alt.Color("Seria:N", scale=alt.Scale(range=colors),
+                                          legend=alt.Legend(orient="bottom", title=None)))
+                  .properties(height=200, description=(
+                      "Wykres pewności detekcji w kolejnych klatkach, skala 0–1; "
+                      f"maksimum {max(cols['Maks. pewność detekcji (0–1)'], default=0):.2f}.")))
+    st.altair_chart(conf_chart, width="stretch")
 
 _history_table()
