@@ -162,12 +162,23 @@ Treść zadania: `docs/zadanie.md` w repo `local-ai-pojazdy-uprzywilejowane` (pr
 |---|---|---|
 | Wejście: ścieżka do pliku MP4 | spełnione | `process_video(input_mp4_path, ...)`; w `app.py` pole ścieżki i wgranie pliku |
 | Wideo z adnotacjami i FPS całego potoku | spełnione | na każdej klatce napis z FPS liczonym jako liczba przetworzonych klatek przez czas od startu `process_video` (z kompilacją modeli, audio i kodowaniem MP4) |
-| JSON z metadanymi dla każdej klatki: `emergency_active`, `vehicles[].confidence`, `vehicles[].box_2d` | spełnione | `scripts/sprawdz_json.py`: 24 pliki, 5903 rekordy na 5903 klatki, 3683 pojazdy, 0 odstępstw |
+| JSON z metadanymi dla każdej klatki: `emergency_active`, `vehicles[].confidence`, `vehicles[].box_2d` | spełnione | `scripts/sprawdz_json.py`: 24 pliki, 5903 rekordy na 5903 klatki, 3563 pojazdy, 0 odstępstw |
 | `vehicles` zawiera tylko aktywne pojazdy uprzywilejowane i jest puste, gdy `emergency_active` jest fałszem | spełnione | ta sama kontrola: 0 klatek z alarmem bez pojazdu i 0 klatek z pojazdem bez alarmu |
-| Inferencja lokalnie na sprzęcie Intela, bez chmury | spełnione | NPU: 24 filmy, 36,6 kl./s całego potoku; iGPU: 24 filmy; kod nie wysyła danych poza komputer |
-| Cel dodatkowy: `lightbar_box_2d` dla każdego pojazdu | spełnione co do formatu | pole ma 3683 z 3683 pojazdów; gdy model belki nie da detekcji, ramka jest oszacowaniem (górne 25% ramki pojazdu) |
+| Inferencja lokalnie na sprzęcie Intela, bez chmury | spełnione | NPU: 24 filmy, 34,3 kl./s całego potoku (przed `LIGHTBAR_STATE` 36,6 i 37,7 w dwóch pomiarach); iGPU: 24 filmy (pomiar sprzed `LIGHTBAR_STATE`); kod nie wysyła danych poza komputer |
+| Cel dodatkowy: `lightbar_box_2d` dla każdego pojazdu | spełnione co do formatu | pole ma 3563 z 3563 pojazdów; gdy model belki nie da detekcji, ramka jest oszacowaniem (górne 25% ramki pojazdu) |
 | Bonus: cała inferencja przez OpenVINO | spełnione | oba modele YOLO11n działają przez `openvino.Core`; wykrywanie syreny to FFT i 7 najbliższych sąsiadów w `numpy`, bez sieci neuronowej |
-| Bonus: potok zbudowany na Intel DL Streamer | tryb opcjonalny, nie domyślny | `INTEL_PIPELINE_BACKEND=dlstreamer`: dekodowanie i detekcja obu modeli w potoku GStreamer (`gvadetect`); 24 z 24 filmów na NPU i CPU, 2739 klatek z alarmem wobec 3263 w trybie domyślnym, 24,6 wobec 36,6 kl./s (sekcja „Tryb Intel DL Streamer”) |
+| Bonus: potok zbudowany na Intel DL Streamer | tryb opcjonalny, nie domyślny | `INTEL_PIPELINE_BACKEND=dlstreamer`: dekodowanie i detekcja obu modeli w potoku GStreamer (`gvadetect`); 24 z 24 filmów na NPU, 3035 klatek z alarmem wobec 3294 w trybie domyślnym, 26,1 wobec 34,3 kl./s; CPU mierzone przed `LIGHTBAR_STATE` (sekcja „Tryb Intel DL Streamer”) |
+
+Dodatkowe kontrole z 2026-12-02 (commit `3bd834a`): plik do pobrania w `app.py` to plik zapisany przez silnik, bez pól pomocniczych; analiza syreny nie zmienia `emergency_active`; wynikowy MP4 filmów `5s`, `15s` i `21s` ma rozdzielczość, liczbę klatek i FPS wejścia (1280x720, 30 kl./s), a ramki w JSON mieszczą się w kadrze.
+
+KPI z zadania (rozdział 4), 24 filmy zespołu, NPU, ustawienia domyślne. Jury ocenia wzrokowo na własnym filmie, więc liczby niżej to pomiar zespołu na własnych etykietach segmentów:
+
+| KPI | Wynik | Jak liczone |
+|---|---|---|
+| Time-to-Alert Latency | mediana 14 klatek (około 0,47 s przy 30 kl./s); 12 z 21 filmów w ciągu 15 klatek | od początku segmentu `sluzby` do pierwszej klatki z `emergency_active`; etykieta segmentu nie wskazuje pierwszego błysku |
+| Pipeline Throughput | 34,3 kl./s łącznie, najwolniejszy film 24,7 kl./s | cały potok z dekodowaniem i kodowaniem MP4, bez analizy syreny |
+| Overall Accuracy (F1) | 0,865 | klatki: 3294 trafione, 1018 pominiętych, 10 fałszywych |
+| False Positive Rate | 0,8% (10 z 1273 klatek `negatyw`), alarm w 1 z 3 filmów `negatyw` | klatki z alarmem w segmentach bez aktywnego pojazdu służb |
 
 Kontrola formatu przed oddaniem wyniku:
 
