@@ -1,10 +1,22 @@
-"""Lokalny silnik MP4. INTEL_PIPELINE_BACKEND=dlstreamer wymusza DL Streamer."""
+"""Lokalny silnik MP4. INTEL_PIPELINE_BACKEND=dlstreamer wymusza DL Streamer.
+
+Zmienne srodowiskowe sciezki OpenVINO (czytane przy tworzeniu detektora):
+  VEHICLE_MODEL, LIGHTBAR_MODEL  katalog z jednym *.xml albo sciezka do .xml (wzgledna od ROOT);
+                                 domyslnie modele legion n640. Rozmiar wejscia (H, W) z modelu.
+  VEHICLE_CONF (0.44), VEHICLE_CONF_ZOOM (0.34), LIGHTBAR_CONF (0.20)  progi pewnosci.
+  PIPELINE_ZOOM  auto (domyslnie: zoom gdy wejscie pojazdow < 1024 px szer.) | 1 | 0.
+  LIGHTBAR_MODE  kadr (domyslnie: lightbar na tym samym widoku co pojazdy) |
+                 wycinki (lightbar na wycinkach wokol max. 3 pojazdow sluzb).
+Po process_video slownik LAST_RUN opisuje ostatni przebieg (modele, wejscia, czasy inferencji).
+"""
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import warnings
 import imageio_ffmpeg
 from collections import deque
 from contextlib import ExitStack
@@ -18,10 +30,130 @@ from siren_audio import siren_seconds
 ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "models/yolo26n-512px-40ep_openvino_model/yolo26n-512px-40ep.xml"
 
-# Klasy zgodne z modelem legion: 0..2 pojazdy uprzywilejowane, 3 lightbar
+# Klasy: 0..2 pojazdy uprzywilejowane (policja, straz_pozarna, pogotowie), 3 lightbar.
+# Modele pojazdow moga miec wiecej klas (np. 1280px: inne_sluzby, zwykly) - uwzgledniane sa tylko 0..2.
+# Modele i progi: zmienne srodowiskowe opisane w docstringu modulu.
 LABELS = ["policja", "straz_pozarna", "pogotowie", "lightbar"]
 EMERGENCY_CLASSES = {0, 1, 2}
 LIGHTBAR_CLASS = 3
+VEHICLE_CLASS_NAMES = ["policja", "straz_pozarna", "pogotowie"]
+LAST_RUN = {}
+
+
+def _env_float(name, default):
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} nie jest liczba") from None
+
+
+def _env_choice(name, default, allowed):
+    value = os.getenv(name, default)
+    if value not in allowed:
+        raise ValueError(f"{name}={value!r}; dozwolone: {', '.join(allowed)}")
+    return value
+
+
+def _resolve_model(env_name, default):
+    """Zwraca sciezke do jedynego pliku .xml wskazanego zmienna (katalog albo .xml)."""
+    value = os.getenv(env_name, default)
+    path = Path(value)
+    if not path.is_absolute():
+        path = ROOT / path
+    if path.is_dir():
+        xmls = sorted(path.glob("*.xml"))
+        if not xmls:
+            raise FileNotFoundError(f"{env_name}: brak pliku .xml w katalogu {path}")
+        if len(xmls) > 1:
+            raise ValueError(f"{env_name}: wiele plikow .xml w {path}: "
+                             f"{[x.name for x in xmls]}; wskaz konkretny plik")
+        return xmls[0]
+    if path.suffix == ".xml" and path.is_file():
+        return path
+    raise FileNotFoundError(f"{env_name}: {path} nie jest katalogiem modelu ani plikiem .xml")
+
+
+def _read_names(xml_path):
+    """Nazwy klas z metadata.yaml obok .xml (prosty parser, bez PyYAML); None gdy brak pliku."""
+    meta = xml_path.parent / "metadata.yaml"
+    if not meta.is_file():
+        return None
+    names, inside = {}, False
+    for line in meta.read_text(encoding="utf-8").splitlines():
+        if not inside:
+            inside = line.strip() == "names:" and not line.startswith(" ")
+            continue
+        m = re.match(r"^\s+(\d+):\s*(.*?)\s*$", line)
+        if not m:
+            break
+        names[int(m.group(1))] = m.group(2).strip("'\"")
+    if not names:
+        raise ValueError(f"{meta}: brak sekcji names:")
+    return [names[i] for i in sorted(names)]
+
+
+def _load_model(core, env_name, default, device, is_vehicle):
+    xml = _resolve_model(env_name, default)
+    compiled = core.compile_model(str(xml), device, {"PERFORMANCE_HINT": "LATENCY"})
+    in_shape = compiled.input(0).partial_shape
+    if not in_shape.is_static or len(in_shape) != 4:
+        raise ValueError(f"{xml}: wymagane statyczne wejscie NCHW, jest {in_shape}")
+    h, w = int(in_shape[2].get_length()), int(in_shape[3].get_length())
+    channels = int(compiled.output(0).partial_shape[1].get_length())
+    names = _read_names(xml)
+    if names is None:
+        warnings.warn(f"{xml.parent}: brak metadata.yaml, pomijam kontrole klas")
+    else:
+        if is_vehicle and names[:3] != VEHICLE_CLASS_NAMES:
+            raise ValueError(f"{xml}: pierwsze 3 klasy to {names}, oczekiwano {VEHICLE_CLASS_NAMES}")
+        if channels != 4 + len(names):
+            raise ValueError(f"{xml}: wyjscie ma {channels} kanalow, a klas {len(names)} "
+                             f"({names}); oczekiwano {4 + len(names)}")
+    return compiled, (h, w), xml
+
+
+def _letterbox(img_bgr, hw):
+    """Letterbox do (H, W) z wypelnieniem 114; zwraca tensor NCHW i (ratio, px, py)."""
+    H, W = hw
+    ch, cw = img_bgr.shape[:2]
+    ratio = min(H / ch, W / cw)
+    rw, rh = max(1, round(cw * ratio)), max(1, round(ch * ratio))
+    px, py = (W - rw) // 2, (H - rh) // 2
+    image = np.full((H, W, 3), 114, np.uint8)
+    image[py:py + rh, px:px + rw] = cv2.resize(img_bgr, (rw, rh))
+    tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
+    return tensor, (ratio, px, py)
+
+
+def _decode(out, thresh, is_vehicle, mapping, offset):
+    """Wyjscie [1, 4+nc, N] -> lista (klasa, pewnosc, [x1, y1, x2, y2]) w ukladzie kadru."""
+    ratio, px, py = mapping
+    ox, oy = offset
+    rows = out[0].T
+    if is_vehicle:
+        classes = rows[:, 4:].argmax(axis=1)
+        scores = rows[:, 4:].max(axis=1)
+        keep = (scores >= thresh) & (classes < 3)
+        labels = classes[keep]
+    else:
+        scores = rows[:, 4:].max(axis=1)
+        keep = scores >= thresh
+        labels = None
+    boxes = rows[keep, :4].copy()
+    boxes[:, :2] -= boxes[:, 2:] / 2
+    confidence = scores[keep]
+    result = []
+    for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), thresh, .55)).flatten():
+        a, b, bw, bh = boxes[i]
+        coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
+        coords = [coords[0] + ox, coords[1] + oy, coords[2] + ox, coords[3] + oy]
+        if coords[2] > coords[0] and coords[3] > coords[1]:
+            cls_id = int(labels[i]) if is_vehicle else LIGHTBAR_CLASS
+            result.append((cls_id, float(confidence[i]), coords))
+    return result
 
 
 def _detector(device, tmp, source):
@@ -49,74 +181,63 @@ def _detector(device, tmp, source):
                 yield boxes
         return
 
-    core = ov.Core()
-    def load(rel_path):
-        return core.compile_model(str(ROOT / "models" / rel_path / "best.xml"), device,
-                                  {"PERFORMANCE_HINT": "LATENCY"})
+    v_conf = _env_float("VEHICLE_CONF", .44)
+    v_conf_zoom = _env_float("VEHICLE_CONF_ZOOM", .34)
+    l_conf = _env_float("LIGHTBAR_CONF", .20)
+    zoom_mode = _env_choice("PIPELINE_ZOOM", "auto", ("auto", "1", "0"))
+    lightbar_mode = _env_choice("LIGHTBAR_MODE", "kadr", ("kadr", "wycinki"))
 
-    vehicles = load("pojazdy-legion-n640-20261201_openvino_model")
-    lights = load("lightbar-legion-n640-20261201_openvino_model")
+    core = ov.Core()
+    core.set_property({"CACHE_DIR": str(ROOT / ".cache" / "openvino")})
+    vehicles, v_hw, v_xml = _load_model(core, "VEHICLE_MODEL",
+                                        "models/pojazdy-legion-n640-20261201_openvino_model",
+                                        device, True)
+    lights, l_hw, l_xml = _load_model(core, "LIGHTBAR_MODEL",
+                                      "models/lightbar-legion-n640-20261201_openvino_model",
+                                      device, False)
+    zoom = {"auto": v_hw[1] < 1024, "1": True, "0": False}[zoom_mode]
+
+    def _run_lights(crop_bgr, offset):
+        tensor, mapping = _letterbox(crop_bgr, l_hw)
+        return _decode(lights(tensor)[lights.output(0)], l_conf, False, mapping, offset)
 
     def _infer_crop(crop_bgr, offset_x, offset_y, is_zoom=False):
-        ch, cw = crop_bgr.shape[:2]
-        ratio = min(640 / ch, 640 / cw)
-        rw, rh = max(1, round(cw * ratio)), max(1, round(ch * ratio))
-        px, py = (640 - rw) // 2, (640 - rh) // 2
-        image = np.full((640, 640, 3), 114, np.uint8)
-        image[py:py + rh, px:px + rw] = cv2.resize(crop_bgr, (rw, rh))
-        tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255
-
-        crop_res = []
-        v_thresh = .34 if is_zoom else .44
-        rows = vehicles(tensor)[vehicles.output(0)][0].T
-        classes = rows[:, 4:].argmax(axis=1)
-        scores = rows[:, 4:].max(axis=1)
-        keep = (scores >= v_thresh) & (classes < 3)
-        boxes = rows[keep, :4].copy()
-        boxes[:, :2] -= boxes[:, 2:] / 2
-        labels, confidence = classes[keep], scores[keep]
-
-        has_emerg = False
-        for i in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), v_thresh, .55)).flatten():
-            a, b, bw, bh = boxes[i]
-            coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
-            coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
-            if coords[2] > coords[0] and coords[3] > coords[1]:
-                cls_id = int(labels[i])
-                crop_res.append((cls_id, float(confidence[i]), coords))
-                if cls_id in EMERGENCY_CLASSES:
-                    has_emerg = True
-
-        if has_emerg:
-            l_rows = lights(tensor)[lights.output(0)][0].T
-            l_scores = l_rows[:, 4:].max(axis=1)
-            l_keep = l_scores >= .20
-            l_boxes = l_rows[l_keep, :4].copy()
-            l_boxes[:, :2] -= l_boxes[:, 2:] / 2
-            l_conf = l_scores[l_keep]
-            for i in np.asarray(cv2.dnn.NMSBoxes(l_boxes.tolist(), l_conf.tolist(), .20, .55)).flatten():
-                a, b, bw, bh = l_boxes[i]
-                coords = (np.array([a - px, b - py, a + bw - px, b + bh - py]) / ratio).round().astype(int)
-                coords = [coords[0] + offset_x, coords[1] + offset_y, coords[2] + offset_x, coords[3] + offset_y]
-                if coords[2] > coords[0] and coords[3] > coords[1]:
-                    crop_res.append((LIGHTBAR_CLASS, float(l_conf[i]), coords))
-
+        tensor, mapping = _letterbox(crop_bgr, v_hw)
+        crop_res = _decode(vehicles(tensor)[vehicles.output(0)],
+                           v_conf_zoom if is_zoom else v_conf, True, mapping, (offset_x, offset_y))
+        if lightbar_mode == "kadr" and any(d[0] in EMERGENCY_CLASSES for d in crop_res):
+            crop_res.extend(_run_lights(crop_bgr, (offset_x, offset_y)))
         return crop_res
 
-    def predict(frame):
+    def _lightbar_crops(frame, vehicles_final):
         h, w = frame.shape[:2]
-        # 1. Detekcja na pełnym kadrze (bliskie i średnie pojazdy)
+        found = []
+        for _, _, (x1, y1, x2, y2) in sorted(vehicles_final, key=lambda d: -d[1])[:3]:
+            mx, my = .15 * (x2 - x1), .15 * (y2 - y1)
+            cx1, cy1 = max(0, int(round(x1 - mx))), max(0, int(round(y1 - my)))
+            cx2, cy2 = min(w, int(round(x2 + mx))), min(h, int(round(y2 + my)))
+            if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+                continue
+            found.extend(_run_lights(frame[cy1:cy2, cx1:cx2], (cx1, cy1)))
+        return found
+
+    def predict(frame):
+        t0 = time.perf_counter()
+        h, w = frame.shape[:2]
+        # 1. Detekcja na pelnym kadrze (bliskie i srednie pojazdy)
         raw_detections = _infer_crop(frame, 0, 0, is_zoom=False)
 
-        # 2. ZOOM na szeroką strefę drogi (10%-90% szerokości, 15%-80% wysokości)
+        # 2. ZOOM na szeroka strefe drogi (10%-90% szerokosci, 15%-80% wysokosci)
         zx1, zy1 = int(w * 0.10), int(h * 0.15)
         zx2, zy2 = int(w * 0.90), int(h * 0.80)
-        if (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
+        if zoom and (zx2 - zx1) >= 160 and (zy2 - zy1) >= 120:
             raw_detections.extend(_infer_crop(frame[zy1:zy2, zx1:zx2], zx1, zy1, is_zoom=True))
 
-        # 3. Połączenie wyników z obu widoków i usunięcie duplikatów przez NMS
+        # 3. Polaczenie wynikow z widokow i usuniecie duplikatow przez NMS
         final_result = []
         for cls_group in (EMERGENCY_CLASSES, {LIGHTBAR_CLASS}):
+            if lightbar_mode == "wycinki" and LIGHTBAR_CLASS in cls_group:
+                raw_detections.extend(_lightbar_crops(frame, final_result))
             grp = [d for d in raw_detections if d[0] in cls_group]
             if not grp:
                 continue
@@ -127,7 +248,15 @@ def _detector(device, tmp, source):
                 coords = np.clip(coords, 0, [w, h, w, h]).tolist()
                 final_result.append((cls_id, conf, coords))
 
+        predict.last_ms = (time.perf_counter() - t0) * 1000
         return final_result
+
+    predict.last_ms = None
+    predict.info = dict(
+        vehicle_model=str(v_xml.relative_to(ROOT)) if v_xml.is_relative_to(ROOT) else str(v_xml),
+        lightbar_model=str(l_xml.relative_to(ROOT)) if l_xml.is_relative_to(ROOT) else str(l_xml),
+        vehicle_input_hw=f"{v_hw[0]}x{v_hw[1]}", lightbar_input_hw=f"{l_hw[0]}x{l_hw[1]}",
+        zoom=zoom, lightbar_mode=lightbar_mode)
 
     while True:
         yield predict
@@ -364,6 +493,7 @@ def process_video(
         raise ValueError("Czułość HSV musi być w zakresie od 0 do 1")
     start = time.monotonic()
     records, tracks, klt_state = [], {}, {}
+    infer_ms, run_info = [], {}
     for target in (video, metadata):
         target.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
@@ -392,11 +522,20 @@ def process_video(
                 det = next(detector, None)
                 if det is None:
                     raise RuntimeError("Brakuje klatki w metadanych DL Streamera")
+                measured = None
                 if callable(det):
-                    boxes = det(frame) if len(records) % 2 == 0 else None
+                    run_info = det.info
+                    if len(records) % 2 == 0:
+                        boxes = det(frame)
+                        measured = det.last_ms
+                        infer_ms.append(measured)
+                    else:
+                        boxes = None
                 else:
                     boxes = det
                 records.append(_annotate(frame, boxes, tracks, len(records) / fps, klt_state, hsv_sensitivity))
+                if measured is not None:
+                    records[-1]["infer_ms"] = measured
                 second = int((len(records) - 1) / fps)
                 audible = second < len(audio_flags) and audio_flags[second]
                 records[-1]["siren_active"] = audible
@@ -428,6 +567,11 @@ def process_video(
         (tmp / "output.mp4").replace(video)
         jtmp.replace(metadata)
     average = len(records) / (time.monotonic() - start)
+    global LAST_RUN
+    LAST_RUN = dict(
+        run_info, detection_frames=len(infer_ms), frames=len(records), fps=average,
+        infer_ms_mean=float(np.mean(infer_ms)) if infer_ms else None,
+        infer_ms_p95=float(np.percentile(infer_ms, 95)) if infer_ms else None)
     if progress_callback:
         progress_callback(1.)
     return records, average
