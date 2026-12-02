@@ -1,6 +1,7 @@
 """One scene-level decision per second of decoded mono audio."""
 from pathlib import Path
 import subprocess
+import imageio_ffmpeg
 
 import cv2
 import numpy as np
@@ -27,7 +28,7 @@ def siren_seconds(source):
     with np.load(MODEL) as archive:
         model = dict(archive)
     flags = []
-    with subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:a:0?",
+    with subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(source), "-map", "0:a:0?",
                            "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as decoder:
         while chunk := decoder.stdout.read(RATE * 2):
