@@ -2,7 +2,7 @@
 
 Lokalny system wykrywania pojazdów uprzywilejowanych (policja, straż pożarna, pogotowie) w filmach MP4. Działa bez chmury na OpenVINO (dwa modele YOLO11n), opcjonalnie z detekcją w potoku Intel DL Streamer; projekt hackathonowy BCM 2026. Silnik czyta film, rysuje ramki, zapisuje MP4 z adnotacjami oraz JSON z decyzją `emergency_active` dla każdej klatki.
 
-Gałąź `test-jakub-pipeline-v2-1280` wychodzi z `test-jakub-pipeline-v2` (commit `8828b83`). Model 1280 px pochodzi z gałęzi `model-yolo11-pojazdy-1280px` (commit `9ce7d9dd`). Silnik OpenVINO czyta modele i progi ze zmiennych środowiskowych (tabela poniżej; refaktor w commicie `0b186d6`).
+Gałąź `wersja-polaczona` to `test-jakub-pipeline-v2-1280` (commit `b93f484`) z dołożonymi elementami gałęzi `wersja-z-rana-v2` (sekcja „Połączenie z gałęzią `wersja-z-rana-v2`”). Gałąź `test-jakub-pipeline-v2-1280` wychodzi z `test-jakub-pipeline-v2` (commit `8828b83`). Model 1280 px pochodzi z gałęzi `model-yolo11-pojazdy-1280px` (commit `9ce7d9dd`). Silnik OpenVINO czyta modele i progi ze zmiennych środowiskowych (tabela poniżej; refaktor w commicie `0b186d6`).
 
 ## Jak działa silnik
 
