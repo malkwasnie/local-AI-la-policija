@@ -505,7 +505,7 @@ Znane ograniczenia:
 - Klasa belki `swiatla_wylaczone` jest traktowana jak `swiatla_wlaczone`.
 - Klasa pojazdu jest nadpisywana przy każdej detekcji, bez głosowania.
 - FPS na ekranie zawiera kompilację modelu, analizę audio i kodowanie x264, więc nie jest czasem samej inferencji; czas inferencji podaje `infer_ms` i `LAST_RUN`.
-- Panel „Telemetria Hardware” w `app.py` pokazuje stałe wartości NPU (78%) i iGPU (64%), nie pomiar. CPU i RAM są mierzone przez `psutil`.
+- Panel „Telemetria Hardware” w `app.py` mierzy NPU dla całego systemu (licznik `npu_busy_time_us` sterownika `intel_vpu`), a iGPU tylko dla procesu aplikacji (czas pracy silników GPU z `/proc/self/fdinfo`, sterownik i915). W trybie DL Streamer inferencja idzie w kontenerze, więc iGPU pokaże 0%. Poza Linuksem albo bez tych liczników panel pokazuje „brak pomiaru”.
 - Tytuł w `app.py` mówi o modelach 640 px, niezależnie od wybranego modelu.
 - Klasy `inne_sluzby` i `zwykly` są odrzucane przy detekcji; pojazd z inną służbą nie wywoła alarmu.
 - Alarm przy radiowozie ze zgaszonymi światłami (ustawienia domyślne): 13 klatek w filmie `1`, 18 klatek w `5s` po zgaszeniu belki.
@@ -529,6 +529,7 @@ Znane ograniczenia:
 | `LIGHTBAR_MODE=wycinki` jako opcja | belka dalekiego auta ma kilka pikseli na pełnym kadrze 640; wcześniejszy pomiar zespołu na filmie 15 s (dokument `docs/jeden-czy-dwa-modele.md` z innej gałęzi, nie ma go w tej) pokazał światła w 137 klatkach zamiast 53. Pomiar na 24 filmach (NPU): wycinki usuwają alarmy w filmach `1` i `2`, z Legion n640 dodają 72 klatki alarmu w `5s` po zgaszeniu belki (wobec 18), więc zostaje opcją |
 | `requirements.txt`: dopisane `imageio-ffmpeg`, `psutil`, `pandas` | importy w `intel_pipeline.py`, `siren_audio.py` i `app.py`; świeża instalacja przez `start-app.sh` kończyła się błędem importu |
 | README przepisany | poprzedni opisywał model YOLO26n 512 px, którego silnik OpenVINO już nie używa |
+| Panel „Telemetria Hardware” w `app.py`: pomiar NPU i iGPU zamiast stałych 78% i 64% | wartości były wpisane w kodzie i nie zależały od pracy sprzętu. Sprawdzone na laptopie Intel (film `11s`, 3 s próbki): spoczynek NPU 0% / iGPU 0%; inferencja na NPU 41% / 0%; na iGPU 0% / 25%; na CPU 0% / 0% |
 | Backend DL Streamer bez zmian | zostaje na YOLO26n 512 px, 4 klasy |
 
 ## Dane

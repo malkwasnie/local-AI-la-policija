@@ -1,5 +1,6 @@
 import streamlit as st
 from pathlib import Path
+import glob
 import shutil
 import subprocess
 import tempfile
@@ -58,6 +59,53 @@ def get_beep_base64():
     return base64.b64encode(buf.getvalue()).decode()
 
 BEEP_B64 = get_beep_base64()
+
+# Liczniki sterowników Intela (Linux). Gdy licznika nie ma, panel pokazuje „brak pomiaru”.
+NPU_BUSY_US = "/sys/devices/pci*/*/npu_busy_time_us"  # czas pracy NPU w mikrosekundach (intel_vpu), cały system
+
+
+def _npu_busy_us():
+    for path in sorted(glob.glob(NPU_BUSY_US)):
+        try:
+            return int(Path(path).read_text())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _gpu_busy_ns():
+    """Czas pracy silników iGPU zużyty przez ten proces (i915, /proc/self/fdinfo), najbardziej zajęty silnik."""
+    if not os.path.isdir("/proc/self/fdinfo"):
+        return None
+    engines, seen = {}, set()
+    for path in glob.glob("/proc/self/fdinfo/*"):
+        try:
+            fields = dict(line.split(":", 1) for line in Path(path).read_text().splitlines() if ":" in line)
+        except OSError:
+            continue
+        client = fields.get("drm-client-id", "").strip()
+        if not client or client in seen:
+            continue
+        seen.add(client)
+        for key, value in fields.items():
+            if key.startswith("drm-engine-") and not key.startswith("drm-engine-capacity-"):
+                engines[key] = engines.get(key, 0) + int(value.split()[0])
+    return max(engines.values(), default=0)
+
+
+def accelerator_sample():
+    return time.monotonic(), _npu_busy_us(), _gpu_busy_ns()
+
+
+def accelerator_load(previous, current):
+    """Zmierzone obciążenie NPU i iGPU w % między dwiema próbkami; None, gdy brak licznika."""
+    elapsed = current[0] - previous[0]
+    npu = gpu = None
+    if elapsed > 0 and previous[1] is not None and current[1] is not None:
+        npu = min(100.0, max(0.0, (current[1] - previous[1]) / (elapsed * 1e6) * 100))
+    if elapsed > 0 and previous[2] is not None and current[2] is not None:
+        gpu = min(100.0, max(0.0, (current[2] - previous[2]) / (elapsed * 1e9) * 100))
+    return npu, gpu
 psutil.cpu_percent(interval=None)
 
 # --- NAGŁÓWEK ---
@@ -81,17 +129,25 @@ with st.sidebar:
 
     st.divider()
     st.subheader("📊 Telemetria Hardware (Live)")
-    cpu_now = psutil.cpu_percent(interval=0.1)
+    probe = accelerator_sample()
+    cpu_now = psutil.cpu_percent(interval=0.2)
     ram_now = psutil.virtual_memory().percent
-    npu_est = 78 if device_code in ["AUTO", "NPU"] else 0
-    gpu_est = 64 if device_code in ["AUTO", "GPU"] else 12
+    npu_now, gpu_now = accelerator_load(probe, accelerator_sample())
 
     c1, c2 = st.columns(2)
-    c1.metric("CPU", f"{cpu_now:.1f}%")
-    c2.metric("RAM", f"{ram_now:.1f}%")
+    cpu_box, ram_box = c1.empty(), c2.empty()
     c3, c4 = st.columns(2)
-    c3.metric("Intel NPU", f"{npu_est}%")
-    c4.metric("Intel iGPU", f"{gpu_est}%")
+    npu_box, gpu_box = c3.empty(), c4.empty()
+
+    def show_telemetry(cpu, ram, npu, gpu):
+        cpu_box.metric("CPU", f"{cpu:.1f}%")
+        ram_box.metric("RAM", f"{ram:.1f}%")
+        npu_box.metric("Intel NPU", "brak pomiaru" if npu is None else f"{npu:.0f}%")
+        gpu_box.metric("Intel iGPU (ten proces)", "brak pomiaru" if gpu is None else f"{gpu:.0f}%")
+
+    show_telemetry(cpu_now, ram_now, npu_now, gpu_now)
+    st.caption("Pomiar: CPU i RAM z psutil, NPU z licznika npu_busy_time_us (cały system), "
+               "iGPU z czasu pracy silników GPU tego procesu. Podczas analizy odświeżane co sekundę.")
     st.progress(min(ram_now / 100.0, 1.0), text=f"Pamięć operacyjna: {ram_now:.1f}%")
     st.caption("100% Local Edge Inference — Zero Cloud.")
 
@@ -167,8 +223,15 @@ if video_path:
             live_status_box = st.empty()
             live_json_box = st.empty()
 
+        telemetry = {"probe": accelerator_sample()}
+
         def on_live_frame(frame_bgr, frame_meta, cur_fps, idx, total):
             live_video_box.image(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
+            sample = accelerator_sample()
+            if sample[0] - telemetry["probe"][0] >= 1.0:
+                show_telemetry(psutil.cpu_percent(interval=None), psutil.virtual_memory().percent,
+                               *accelerator_load(telemetry["probe"], sample))
+                telemetry["probe"] = sample
             if frame_meta.get("emergency_active"):
                 live_status_box.error(f"🚨 LIVE Klatka #{idx}: WYKRYTO POJAZD UPRZYWILEJOWANY ({cur_fps:.1f} FPS)")
             else:
